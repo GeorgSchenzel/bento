@@ -24,3 +24,6 @@ result
 
 # bento box overlays (linux build artifacts)
 .bento/
+
+# shallow clone for the devenv sandboxing feasibility study
+/devenv/
