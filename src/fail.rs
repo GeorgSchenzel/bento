@@ -40,6 +40,11 @@ pub fn no_box(name: &str) -> anyhow::Error {
     fail(NO_BOX, format!("no box '{name}'"))
 }
 
+/// A box without that cell: 121 as for a box, the message says which.
+pub fn no_cell(box_name: &str, cell: &str) -> anyhow::Error {
+    fail(NO_BOX, format!("no cell '{cell}' in box '{box_name}'"))
+}
+
 /// The exit code for an error: its own when it carries one (anywhere in its
 /// chain), else 125.
 pub fn code_of(err: &anyhow::Error) -> u8 {

@@ -23,6 +23,16 @@
             mkdir -p $out/bin
             $CC -O2 -Wall -o $out/bin/bento-run ${./bento-run.c}
           '';
+          # bento's in-box scripts, with their interpreters fixed
+          script =
+            name: interpreter: src:
+            pkgs.runCommand name { } ''
+              mkdir -p $out/bin
+              { echo "#!${interpreter}"; tail -n +2 ${src}; } > $out/bin/${name}
+              chmod 755 $out/bin/${name}
+            '';
+          bento-cell = script "bento-cell" "${pkgs.bash}/bin/bash" ./bento-cell.sh;
+          bento-dockerd = script "bento-dockerd" "${pkgs.python3}/bin/python3" ./bento-dockerd.py;
         in
         {
           default = pkgs.buildEnv {
@@ -30,6 +40,8 @@
             # agents and other extra tools come from the config's `tools`
             paths = with pkgs; [
               bento-run
+              bento-cell # cells: namespaces, NAT, the resolver
+              bento-dockerd # a cell's docker socket, dockerd on first use
               bashInteractive # bento's scripts and `enter`
               coreutils
               findutils
@@ -41,13 +53,16 @@
               util-linux # mount, findmnt, setsid for the boot script
               cacert # git and nix over https
               devenv
-              docker # dockerd runs in every box; includes compose and buildx
+              docker # a dockerd per cell; includes compose and buildx
               git
               just
               python3
               uv
               socat # channel shims and nix forwarding
               ncurses # terminfo for the host's TERM
+              iproute2 # cells' namespaces and veths
+              nftables # cells' NAT
+              dnsmasq # the in-box resolver
             ];
           };
         }

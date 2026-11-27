@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# bento-cell: a box's cells (CELLS.md). Run as root in the box's own
+# namespaces, by the boot script (`boot`) and by bento's `cell` commands and
+# `exec --cell` (the rest).
+#
+#   bento-cell boot                   at every boot: NAT, the resolver, every cell with a record
+#   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
+#   bento-cell up <cell>              (re)make its namespace, veth and docker socket
+#   bento-cell env <cell>             make sure it's up, print its env (K=V\0…)
+#   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
+#   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes run in it
+#   bento-cell ls                     one name per line
+#
+# Exit codes: 3 no such cell, 4 it exists, 5 busy, 1 anything else.
+#
+# A cell is its record and docker data under /bento/data/cells/<cell>/ (on
+# the data disk), its dir /workspace/<cell>, the network namespace
+# /var/run/netns/<cell> with a veth pair to the box's namespace (a /30 from
+# 10.200/16 by the cell's index; interface names come from the index, never
+# from the name), NAT out through eth0, and its docker socket
+# /var/run/cells/<cell>/docker.sock (bento-dockerd). /var/run is a tmpfs made
+# at each boot (guest.rs), so namespaces, sockets and pids never outlive one.
+set -euo pipefail
+export PATH=/nix/var/nix/gcroots/bento/tools/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin
+
+CELLS=/bento/data/cells
+RUN=/var/run/cells
+NETNS=/var/run/netns
+WS=/workspace
+# the in-box resolver, on a dummy interface every cell reaches through its
+# default route; outside 172.16/12 (msb's guest and gateway)
+DNS=10.199.0.1
+
+die() {
+  echo "bento-cell: $1" >&2
+  exit "${2:-1}"
+}
+
+check_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "bad cell name '$1'"; }
+exists() { [ -f "$CELLS/$1/index" ]; }
+need() {
+  check_name "$1"
+  exists "$1" || die "no cell '$1'" 3
+}
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+
+# One lock for every change to the cells. Children re-run with
+# BENTO_CELL_LOCKED set don't take it again; daemons started under it get
+# `9>&-` so they never hold it.
+lock() {
+  [ -n "${BENTO_CELL_LOCKED:-}" ] && return 0
+  mkdir -p "$RUN"
+  exec 9>"$RUN.lock"
+  flock 9
+  export BENTO_CELL_LOCKED=1
+}
+
+names() {
+  local f d
+  for f in "$CELLS"/*/index; do
+    [ -f "$f" ] || continue
+    d=${f%/index}
+    echo "${d##*/}"
+  done
+}
+
+next_index() {
+  local used n
+  used=" $(cat "$CELLS"/*/index 2>/dev/null | tr '\n' ' ' || true) "
+  for ((n = 1; n <= 254; n++)); do
+    if [[ $used != *" $n "* ]]; then
+      echo "$n"
+      return 0
+    fi
+  done
+  die "no free cell index (254 cells at most)"
+}
+
+# One table for every cell: whatever leaves through the box's interface from
+# a cell's /30 is masqueraded. (Without a box-level dockerd the FORWARD
+# policy is accept.)
+nat() {
+  echo 1 >/proc/sys/net/ipv4/ip_forward
+  nft -f - <<'EOF'
+table ip bento
+delete table ip bento
+table ip bento {
+  chain post {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.200.0.0/16 oifname "eth0" masquerade
+  }
+}
+EOF
+}
+
+# dnsmasq on $DNS, forwarding to msb's gateway (which answers DNS), and the
+# box's /etc/resolv.conf pointed at it: msb writes that file at every boot, and
+# it is what every namespace reads (`nsenter --net` keeps the box's /etc) and
+# what each cell's dockerd copies into its containers.
+resolver() {
+  local gw
+  gw=$(ip -4 route show default | sed -n 's/.* via \([0-9.]*\).*/\1/p' | head -n 1)
+  [ -n "$gw" ] || die "no default route (msb's gateway answers DNS)"
+  ip link show bento0 >/dev/null 2>&1 || ip link add bento0 type dummy
+  ip addr replace "$DNS/32" dev bento0
+  ip link set bento0 up
+  cat >"$RUN/dnsmasq.conf" <<EOF
+listen-address=$DNS
+bind-interfaces
+no-resolv
+no-hosts
+server=$gw
+user=root
+pid-file=$RUN/dnsmasq.pid
+log-facility=$RUN/dnsmasq.log
+EOF
+  alive "$RUN/dnsmasq.pid" || dnsmasq --conf-file="$RUN/dnsmasq.conf" 9>&-
+  printf 'nameserver %s\n' "$DNS" >/etc/resolv.conf
+}
+
+up() {
+  local c=$1 n h i
+  n=$(cat "$CELLS/$c/index")
+  h=vcell$n
+  mkdir -p "$RUN/$c" "$WS/$c"
+  [ -e "$NETNS/$c" ] || ip netns add "$c"
+  ip -n "$c" link set lo up
+  if ! ip -n "$c" link show eth0 >/dev/null 2>&1; then
+    ip link del "$h" 2>/dev/null || true
+    ip link add "$h" type veth peer name eth0 netns "$c"
+  fi
+  ip addr replace "10.200.$n.1/30" dev "$h"
+  ip link set "$h" up
+  ip -n "$c" addr replace "10.200.$n.2/30" dev eth0
+  ip -n "$c" link set eth0 up
+  ip -n "$c" route replace default via "10.200.$n.1"
+  if ! alive "$RUN/$c/activator.pid"; then
+    rm -f "$RUN/$c/docker.sock"
+    setsid -f bento-dockerd "$c" </dev/null >>"$RUN/$c/dockerd.log" 2>&1 9>&-
+    for ((i = 0; i < 100; i++)); do
+      [ -S "$RUN/$c/docker.sock" ] && return 0
+      sleep 0.05
+    done
+    die "cell $c: its docker socket didn't appear (see $RUN/$c/dockerd.log)"
+  fi
+}
+
+# Every process in cell $1's network namespace.
+netns_pids() {
+  [ -e "$NETNS/$1" ] || return 0
+  local want p
+  want="net:[$(stat -L -c %i "$NETNS/$1")]"
+  for p in /proc/[0-9]*; do
+    if [ "$(readlink "$p/ns/net" 2>/dev/null)" = "$want" ]; then echo "${p#/proc/}"; fi
+  done
+}
+
+# The cell's dockerd and what it runs for its containers (they live in their
+# own namespaces, but containerd, the shims and docker-proxy in the cell's).
+is_docker() {
+  case $(cat "/proc/$1/comm" 2>/dev/null) in
+    dockerd | containerd | containerd-shim* | docker-proxy | runc | docker-init) return 0 ;;
+  esac
+  return 1
+}
+
+# Processes of the cell's own: everything but its docker.
+user_pids() {
+  local p
+  for p in $(netns_pids "$1"); do
+    if ! is_docker "$p"; then echo "$p"; fi
+  done
+}
+
+stop() {
+  local c=$1 pids i pidf
+  pids=$(user_pids "$c")
+  if [ -n "$pids" ]; then
+    # shellcheck disable=SC2086
+    kill -HUP $pids 2>/dev/null || true
+    # shellcheck disable=SC2086
+    kill -CONT $pids 2>/dev/null || true
+    for ((i = 0; i < 50; i++)); do
+      pids=$(user_pids "$c")
+      [ -z "$pids" ] && break
+      sleep 0.1
+    done
+    # shellcheck disable=SC2086
+    if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
+  fi
+  # its dockerd last: SIGTERM stops its containers and its containerd
+  pidf=$RUN/$c/docker.pid
+  if alive "$pidf"; then
+    kill -TERM "$(cat "$pidf")" 2>/dev/null || true
+    for ((i = 0; i < 200; i++)); do
+      alive "$pidf" || break
+      sleep 0.1
+    done
+    if alive "$pidf"; then kill -KILL "$(cat "$pidf")" 2>/dev/null || true; fi
+  fi
+  # whatever is left: in the namespace, and in the containers' cgroup
+  pids=$(netns_pids "$c")
+  # shellcheck disable=SC2086
+  if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
+  if [ -f "/sys/fs/cgroup/cell-$c/cgroup.kill" ]; then
+    echo 1 >"/sys/fs/cgroup/cell-$c/cgroup.kill" 2>/dev/null || true
+  fi
+}
+
+# Everything of a cell, its record first (a cell half removed is no cell).
+remove() {
+  local c=$1 n="" i m
+  n=$(cat "$CELLS/$c/index" 2>/dev/null || true)
+  stop "$c"
+  if alive "$RUN/$c/activator.pid"; then
+    kill -TERM "$(cat "$RUN/$c/activator.pid")" 2>/dev/null || true
+    for ((i = 0; i < 50; i++)); do
+      alive "$RUN/$c/activator.pid" || break
+      sleep 0.1
+    done
+  fi
+  rm -f "$CELLS/$c/index"
+  # mounts its dockerd left behind (overlays, containers' namespaces)
+  { findmnt -rn -o TARGET | grep -E "^($CELLS/$c|$RUN/$c)(/|\$)" | sort -r || true; } |
+    while read -r m; do umount -l "$m" 2>/dev/null || true; done
+  if [ -e "$NETNS/$c" ]; then ip netns del "$c" || true; fi
+  if [ -n "$n" ]; then ip link del "vcell$n" 2>/dev/null || true; fi
+  if [ -d "/sys/fs/cgroup/cell-$c" ]; then
+    find "/sys/fs/cgroup/cell-$c" -depth -type d -exec rmdir {} + 2>/dev/null || true
+  fi
+  rm -rf "${RUN:?}/$c" "${CELLS:?}/$c" "${WS:?}/$c"
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+  boot)
+    mkdir -p "$RUN" "$CELLS"
+    nat
+    resolver
+    # a cell that doesn't come up doesn't fail the boot: its next exec tries
+    # again and says why
+    for c in $(names); do
+      "$0" up "$c" || echo "bento-cell: cell $c didn't come up" >&2
+    done
+    ;;
+  create)
+    [ $# -ge 1 ] || die "usage: bento-cell create <cell> [K=V]…"
+    c=$1
+    shift
+    check_name "$c"
+    lock
+    exists "$c" && die "cell '$c' exists" 4
+    n=$(next_index)
+    mkdir -p "$CELLS/$c"
+    if [ $# -gt 0 ]; then printf '%s\0' "$@" >"$CELLS/$c/env"; else : >"$CELLS/$c/env"; fi
+    echo "$n" >"$CELLS/$c/index.new"
+    mv "$CELLS/$c/index.new" "$CELLS/$c/index"
+    if ! "$0" up "$c"; then
+      remove "$c"
+      die "cell '$c' didn't come up; nothing of it is left"
+    fi
+    ;;
+  up)
+    need "${1:-}"
+    lock
+    up "$1"
+    ;;
+  env)
+    need "${1:-}"
+    if ! { [ -e "$NETNS/$1" ] && alive "$RUN/$1/activator.pid"; }; then
+      lock
+      need "$1"
+      up "$1"
+    fi
+    cat "$CELLS/$1/env"
+    ;;
+  stop)
+    need "${1:-}"
+    stop "$1"
+    ;;
+  rm)
+    c=${1:-}
+    force=${2:-}
+    check_name "$c"
+    lock
+    if ! exists "$c"; then
+      [ "$force" = --force ] || die "no cell '$c'" 3
+      exit 0
+    fi
+    if [ "$force" != --force ]; then
+      pids=$(user_pids "$c")
+      [ -z "$pids" ] || die "processes run in cell '$c' ($(echo "$pids" | tr '\n' ' ')); stop it first, or --force" 5
+    fi
+    remove "$c"
+    ;;
+  ls)
+    names
+    ;;
+  *)
+    die "usage: bento-cell boot|create|up|env|stop|rm|ls …"
+    ;;
+esac

@@ -1,5 +1,6 @@
 mod boxes;
 mod builder;
+mod cells;
 mod config;
 mod cp;
 mod exec;
@@ -71,6 +72,9 @@ enum Command {
     /// Run a command in a box (argv, no shell)
     Exec {
         name: String,
+        /// In this cell: its network namespace, dir and env
+        #[arg(long)]
+        cell: Option<String>,
         /// Fail with 122 instead of booting a stopped box
         #[arg(long)]
         no_start: bool,
@@ -80,7 +84,8 @@ enum Command {
         /// A pty (needs a terminal)
         #[arg(short = 't')]
         tty: bool,
-        /// Working dir (absolute; default /workspace)
+        /// Working dir (default /workspace, or the cell's dir; relative:
+        /// under the cell's dir, with --cell only)
         #[arg(short = 'w', value_name = "DIR")]
         workdir: Option<String>,
         /// K=V, or K alone: K's value from this environment (unset: not set)
@@ -92,6 +97,9 @@ enum Command {
     /// bash in a box
     Enter {
         name: String,
+        /// In this cell
+        #[arg(long)]
+        cell: Option<String>,
         #[arg(long)]
         no_start: bool,
         #[arg(short = 'w', value_name = "DIR")]
@@ -99,6 +107,11 @@ enum Command {
         /// K=V, or K alone: K's value from this environment (unset: not set)
         #[arg(short = 'e', value_name = "K[=V]")]
         env: Vec<String>,
+    },
+    /// A box's cells: each with its own dir, network namespace and dockerd
+    Cell {
+        #[command(subcommand)]
+        action: CellAction,
     },
     /// Copy a file or dir into or out of a box (`<name>:<path>` is the box side)
     Cp { src: String, dest: String },
@@ -131,6 +144,43 @@ enum Command {
     Builder {
         #[command(subcommand)]
         action: Option<BuilderAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CellAction {
+    /// Make a cell (boots the box if it is stopped)
+    Create {
+        #[arg(value_name = "BOX")]
+        box_name: String,
+        cell: String,
+        /// The cell's env, for its life
+        #[arg(short = 'e', value_name = "K=V")]
+        env: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a cell and remove it: its namespace, docker data and dir
+    Rm {
+        #[arg(value_name = "BOX")]
+        box_name: String,
+        cell: String,
+        /// Even while processes run in it; a missing cell is fine
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop a cell's processes (SIGHUP, then SIGKILL after 5 s), its dockerd last
+    Stop {
+        #[arg(value_name = "BOX")]
+        box_name: String,
+        cell: String,
+    },
+    /// List a box's cells (never boots it)
+    Ls {
+        #[arg(value_name = "BOX")]
+        box_name: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -232,6 +282,7 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
         }
         Command::Exec {
             name,
+            cell,
             no_start,
             interactive,
             tty,
@@ -240,6 +291,7 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
             command,
         } => {
             let opts = ExecArgs {
+                cell,
                 no_start,
                 stdin: interactive,
                 tty,
@@ -250,11 +302,13 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
         }
         Command::Enter {
             name,
+            cell,
             no_start,
             workdir,
             env,
         } => {
             let opts = ExecArgs {
+                cell,
                 no_start,
                 stdin: true,
                 tty: true,
@@ -265,6 +319,7 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
         }
         Command::Claude { name, args } => agent(instance, &name, "claude", args).await,
         Command::Opencode { name, args } => agent(instance, &name, "opencode", args).await,
+        Command::Cell { action } => cell_cmd(instance, action).await,
         Command::Cp { src, dest } => {
             cp_cmd(instance, &src, &dest).await?;
             Ok(0)
@@ -370,6 +425,7 @@ fn check_host() -> Result<()> {
 }
 
 struct ExecArgs {
+    cell: Option<String>,
     no_start: bool,
     stdin: bool,
     tty: bool,
@@ -394,10 +450,12 @@ fn exec_env(
 }
 
 /// The env of a caller's command: bento's own and the global env as of the
-/// box's boot, its env_files read now, the box's `create -e`, then `-e`.
-/// An env_files entry that `-e` overrides isn't read.
+/// box's boot, its env_files read now, the box's `create -e`, the cell's
+/// (its `cell create -e`, DOCKER_HOST, BENTO_CELL), then `-e`. An env_files
+/// entry that `-e` overrides isn't read.
 fn command_env(
     st: &state::BoxState,
+    cell: &[(String, String)],
     extra: &[(String, String)],
     tty: bool,
 ) -> Result<Vec<(String, String)>> {
@@ -436,17 +494,32 @@ fn command_env(
         vec![]
     };
     Ok(guest::merge_env(&[
-        &term, &boot.env, &files, &st.env, extra,
+        &term, &boot.env, &files, &st.env, cell, extra,
     ]))
+}
+
+/// The command's dir: `-w`, else /workspace or the cell's dir. A relative
+/// `-w` is under the cell's dir, and needs a cell.
+fn exec_cwd(workdir: Option<String>, cell: Option<&str>) -> Result<String> {
+    let base = match cell {
+        Some(c) => guest::cell_dir(c),
+        None => guest::WORKSPACE.to_string(),
+    };
+    match (workdir, cell) {
+        (None, _) => Ok(base),
+        (Some(w), _) if w.starts_with('/') => Ok(w),
+        (Some(w), Some(_)) => Ok(format!("{base}/{w}")),
+        (Some(w), None) => Err(fail::usage(format!("-w {w}: must be absolute"))),
+    }
 }
 
 async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String>) -> Result<u8> {
     names::check_box(name)?;
-    let extra = exec_env(&a.env, |k| std::env::var_os(k))?;
-    let cwd = a.workdir.unwrap_or_else(|| guest::WORKSPACE.to_string());
-    if !cwd.starts_with('/') {
-        return Err(fail::usage(format!("-w {cwd}: must be absolute")));
+    if let Some(c) = &a.cell {
+        names::check_cell(c)?;
     }
+    let extra = exec_env(&a.env, |k| std::env::var_os(k))?;
+    let cwd = exec_cwd(a.workdir, a.cell.as_deref())?;
     if a.tty {
         need_tty("bento exec -t")?;
     }
@@ -454,7 +527,11 @@ async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String
         return Err(fail::usage("no command"));
     }
     let (sb, st, _config) = boxes::ensure_running(instance, name, a.no_start).await?;
-    let env = command_env(&st, &extra, a.tty)?;
+    let cell_env = match &a.cell {
+        Some(c) => cells::enter(&sb, name, c).await?,
+        None => vec![],
+    };
+    let env = command_env(&st, &cell_env, &extra, a.tty)?;
     exec::run(
         &sb,
         exec::Command {
@@ -463,9 +540,55 @@ async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String
             env,
             stdin: a.stdin,
             tty: a.tty,
+            cell: a.cell,
         },
     )
     .await
+}
+
+async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
+    match action {
+        CellAction::Create {
+            box_name,
+            cell,
+            env,
+            json,
+        } => {
+            names::check_box(&box_name)?;
+            names::check_cell(&cell)?;
+            let env = env
+                .iter()
+                .map(|e| names::parse_env_arg(e))
+                .collect::<Result<Vec<_>>>()?;
+            let created = cells::create(instance, &box_name, &cell, &env).await?;
+            if json {
+                print_json(&created)?;
+            } else {
+                eprintln!("bento: cell '{cell}' in box '{box_name}': {}", created.dir);
+            }
+        }
+        CellAction::Rm {
+            box_name,
+            cell,
+            force,
+        } => cells::rm(instance, &box_name, &cell, force).await?,
+        CellAction::Stop { box_name, cell } => {
+            let _ = boxes::config_lenient(instance);
+            cells::stop(instance, &box_name, &cell).await?
+        }
+        CellAction::Ls { box_name, json } => {
+            let _ = boxes::config_lenient(instance);
+            let cells = cells::ls(instance, &box_name).await?;
+            if json {
+                print_json(&cells)?;
+            } else {
+                for c in &cells {
+                    println!("{}  {}  {}", c.name, c.state, c.dir);
+                }
+            }
+        }
+    }
+    Ok(0)
 }
 
 async fn agent(instance: &Instance, name: &str, agent: &str, args: Vec<String>) -> Result<u8> {
@@ -478,6 +601,7 @@ fn agent_exec(agent: &str, args: Vec<String>, tty: bool) -> (ExecArgs, Vec<Strin
     let mut argv = vec![agent.to_string()];
     argv.extend(args);
     let opts = ExecArgs {
+        cell: None,
         no_start: false,
         stdin: true,
         tty,
@@ -537,7 +661,7 @@ async fn copy_in(
         ));
     }
     let (sb, st, _) = boxes::ensure_running(instance, name, false).await?;
-    let env = command_env(&st, &[], false)?;
+    let env = command_env(&st, &[], &[], false)?;
     let dest_kind = guest_kind(&sb, &env, guest_dest).await?;
     let place = cp::place(src_arg, kind, guest_dest, dest_kind)?;
     let host = host.to_path_buf();
@@ -561,7 +685,7 @@ async fn copy_out(
     names::check_box(name)?;
     check_guest_path(guest_src)?;
     let (sb, st, _) = boxes::ensure_running(instance, name, false).await?;
-    let env = command_env(&st, &[], false)?;
+    let env = command_env(&st, &[], &[], false)?;
     let src_kind = guest_kind(&sb, &env, guest_src).await?;
     let place = cp::place(guest_src, src_kind, dest_arg, cp::host_kind(host))?;
     let (adir, aname) = cp::archive_root(guest_src);
@@ -608,6 +732,7 @@ mod tests {
         match c.command {
             Command::Exec {
                 name,
+                cell,
                 no_start,
                 interactive,
                 tty,
@@ -616,6 +741,7 @@ mod tests {
                 command,
             } => {
                 assert_eq!(name, "b");
+                assert_eq!(cell, None);
                 assert!(no_start && interactive && !tty);
                 assert_eq!(workdir.as_deref(), Some("/x"));
                 assert_eq!(env, ["A=1"]);
@@ -644,6 +770,43 @@ mod tests {
             Command::Claude { args, .. } => assert_eq!(args, ["--resume", "-p", "x"]),
             _ => panic!(),
         }
+        match p(&["exec", "b", "--cell", "c", "-w", "sub", "--", "pwd"])
+            .unwrap()
+            .command
+        {
+            Command::Exec { cell, command, .. } => {
+                assert_eq!(cell.as_deref(), Some("c"));
+                assert_eq!(command, ["pwd"]);
+            }
+            _ => panic!(),
+        }
+        match p(&["enter", "b", "--cell", "c"]).unwrap().command {
+            Command::Enter { cell, .. } => assert_eq!(cell.as_deref(), Some("c")),
+            _ => panic!(),
+        }
+        match p(&["cell", "create", "b", "c", "-e", "A=1", "--json"])
+            .unwrap()
+            .command
+        {
+            Command::Cell {
+                action:
+                    CellAction::Create {
+                        box_name,
+                        cell,
+                        env,
+                        json,
+                    },
+            } => {
+                assert_eq!((box_name.as_str(), cell.as_str()), ("b", "c"));
+                assert_eq!(env, ["A=1"]);
+                assert!(json);
+            }
+            _ => panic!(),
+        }
+        assert!(p(&["cell", "rm", "b", "c", "--force"]).is_ok());
+        assert!(p(&["cell", "stop", "b", "c"]).is_ok());
+        assert!(p(&["cell", "ls", "b", "--json"]).is_ok());
+        assert!(p(&["cell", "create", "b"]).is_err());
         let v = p(&["--version"]).unwrap_err();
         assert_eq!(v.kind(), clap::error::ErrorKind::DisplayVersion);
         assert!(v.to_string().contains("(contract 2)"));
@@ -670,8 +833,9 @@ mod tests {
                 env_files: vec![("TOK".into(), d.join("tok"))],
             }),
             ports: Default::default(),
+            cells: Default::default(),
         };
-        let env = command_env(&st, &[("B".into(), "exec".into())], false).unwrap();
+        let env = command_env(&st, &[], &[("B".into(), "exec".into())], false).unwrap();
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("A"), Some("box"));
         assert_eq!(get("B"), Some("exec"));
@@ -680,15 +844,64 @@ mod tests {
         assert_eq!(get("PATH"), Some("/p"));
         assert_eq!(get("TERM"), None);
         // -e TOK (from the caller) wins over env_files.TOK
-        let env = command_env(&st, &[("TOK".into(), "caller".into())], false).unwrap();
+        let env = command_env(&st, &[], &[("TOK".into(), "caller".into())], false).unwrap();
         let tok: Vec<_> = env.iter().filter(|(n, _)| n == "TOK").collect();
         assert_eq!(tok, [&("TOK".to_string(), "caller".to_string())]);
         std::fs::remove_file(d.join("tok")).unwrap();
-        let err = command_env(&st, &[], false).unwrap_err();
+        let err = command_env(&st, &[], &[], false).unwrap_err();
         assert_eq!(fail::code_of(&err), fail::OTHER);
         // an overridden env_files file isn't read: its absence doesn't matter
-        assert!(command_env(&st, &[("TOK".into(), "caller".into())], false).is_ok());
+        assert!(command_env(&st, &[], &[("TOK".into(), "caller".into())], false).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cell_env_between_the_boxs_and_exec_e() {
+        let st = state::BoxState {
+            name: "b".into(),
+            msb_name: "bento-b".into(),
+            ip: std::net::Ipv4Addr::new(127, 77, 0, 1),
+            env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
+            phase: state::Phase::Ready,
+            boot: Some(state::Boot {
+                config_hash: "h".into(),
+                env: vec![("PATH".into(), "/p".into())],
+                env_files: vec![],
+            }),
+            ports: Default::default(),
+            cells: Default::default(),
+        };
+        let cell = [
+            ("B".to_string(), "cell".to_string()),
+            ("C".into(), "cell".into()),
+            (
+                "DOCKER_HOST".into(),
+                "unix:///var/run/cells/c/docker.sock".into(),
+            ),
+        ];
+        let extra = [("C".to_string(), "exec".to_string())];
+        let env = command_env(&st, &cell, &extra, false).unwrap();
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("A"), Some("box"));
+        assert_eq!(get("B"), Some("cell"));
+        assert_eq!(get("C"), Some("exec"));
+        assert_eq!(
+            get("DOCKER_HOST"),
+            Some("unix:///var/run/cells/c/docker.sock")
+        );
+    }
+
+    #[test]
+    fn exec_dirs() {
+        assert_eq!(exec_cwd(None, None).unwrap(), "/workspace");
+        assert_eq!(exec_cwd(None, Some("c")).unwrap(), "/workspace/c");
+        assert_eq!(exec_cwd(Some("/etc".into()), Some("c")).unwrap(), "/etc");
+        assert_eq!(
+            exec_cwd(Some("a/b".into()), Some("c")).unwrap(),
+            "/workspace/c/a/b"
+        );
+        let err = exec_cwd(Some("rel".into()), None).unwrap_err();
+        assert_eq!(fail::code_of(&err), fail::USAGE);
     }
 
     #[test]

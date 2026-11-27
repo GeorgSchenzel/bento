@@ -228,7 +228,7 @@ expect_code "create p0-a" 0 bento create p0-a
 check "a missing git token file is a warning" grep -q 'warning: git.missing.e2e.invalid' "$H/last.err"
 check "ls shows p0-a running" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"running\"'"
 expect_code "create of an existing name is 123" 123 bento create p0-a
-expect_code "docker answers right after create" 0 bx p0-a -- docker info
+check "no box-level dockerd: docker is used from cells" sh -c "! '$B' exec p0-a -- docker info >/dev/null 2>&1 </dev/null"
 check "the box's builder is the instance's" sh -c "'$B' ls 2>&1 >/dev/null | grep -q '^builder: running'"
 expect_code "create -e" 0 bento create p0-b -e BOXVAR=b1
 check "create -e is set in the box" test "$(out_of p0-b -- printenv BOXVAR)" = b1
@@ -293,7 +293,7 @@ else
 fi
 
 section "the data disk"
-bx p0-a -- sh -c 'echo w > /workspace/w; echo h > ~/h; mkdir -p ~/.local/state/herdr-core; echo id1 > ~/.local/state/herdr-core/core.json; echo r > /etc/rootfs-marker; docker volume create e2evol' >/dev/null 2>&1
+bx p0-a -- sh -c 'echo w > /workspace/w; echo h > ~/h; mkdir -p ~/.local/state/herdr-core; echo id1 > ~/.local/state/herdr-core/core.json; echo r > /etc/rootfs-marker' >/dev/null 2>&1
 bx p0-a -- sh -c 'echo copy-edited > /etc/e2e-copy' >/dev/null 2>&1
 echo copy-2 >"$H/copy.txt"
 expect_code "stop" 0 bento stop p0-a
@@ -303,11 +303,10 @@ expect_code "exec --no-start on a stopped box is 122" 122 bx p0-a --no-start -- 
 check "ports of a stopped box: not running, no addresses" \
   sh -c "'$B' ports p0-a --json | grep -q '\"running\":false'"
 expect_code "start" 0 bento start p0-a
-check "after stop/start: workspace, HOME, hc's state, docker" \
-  test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json; docker volume ls -q | grep -c e2evol')" = "w
+check "after stop/start: workspace, HOME, hc's state" \
+  test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
 h
-id1
-1"
+id1"
 check "after stop/start: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
 check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-2
 
@@ -316,11 +315,10 @@ ls_of() { "$B" ls --json | json_get "[(b['state'], b['config_changed']) for b in
 check "a changed config shows as config_changed" test "$(ls_of p0-a)" = "[('running', True)]"
 check "start on a running box warns about the config" sh -c "'$B' start p0-a 2>&1 | grep -q 'config changed'"
 expect_code "restart recreates" 0 bento restart p0-a
-check "after a recreate: workspace, HOME, hc's state, docker" \
-  test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json; docker volume ls -q | grep -c e2evol')" = "w
+check "after a recreate: workspace, HOME, hc's state" \
+  test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
 h
-id1
-1"
+id1"
 expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
 check "after a recreate: the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
 check "config_changed is false again" test "$(ls_of p0-a)" = "[('running', False)]"
@@ -348,6 +346,84 @@ check "no host listener: EOF before any reply" sh -c "'$B' exec p0-a -- python3 
 import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"/run/bento/e2e.sock\"); s.sendall(b\"x\"); print(repr(s.recv(10)))' 2>/dev/null | grep -qx \"b''\""
 python3 "$H/echo.py" "$H/echo.sock" &
 PIDS+=($!)
+
+section "cells"
+cx() { "$B" exec "$1" --cell "$2" "${@:3}" </dev/null; } # exec in a cell, without stdin
+cell_out() { cx "$@" 2>/dev/null; }
+expect_code "cell create one" 0 bento cell create p0-a one -e CELLVAR=c1 --json
+check "... --json: name, box, dir" grep -q '{"name":"one","box":"p0-a","dir":"/workspace/one"}' "$H/last.out"
+expect_code "cell create two" 0 bento cell create p0-a two
+expect_code "cell create of an existing cell is 123" 123 bento cell create p0-a one
+expect_code "cell create in a missing box is 121" 121 bento cell create p0-none one
+expect_code "cell create with a bad name is 120" 120 bento cell create p0-a Bad_Name
+expect_code "exec --cell of a missing cell is 121" 121 cx p0-a nope -- true
+check "... the message names the cell" grep -q "no cell 'nope' in box 'p0-a'" "$H/last.err"
+check "cell ls --json" test "$("$B" cell ls p0-a --json)" = '[{"name":"one","dir":"/workspace/one","state":"up"},{"name":"two","dir":"/workspace/two","state":"up"}]'
+expect_code "cell ls of a missing box is 121" 121 bento cell ls p0-none
+check "exec --cell: the cell's dir" test "$(cell_out p0-a one -- pwd)" = /workspace/one
+check "exec --cell -w relative: under the cell's dir" sh -c "'$B' exec p0-a --cell one -- mkdir -p sub </dev/null && test \"\$('$B' exec p0-a --cell one -w sub -- pwd </dev/null)\" = /workspace/one/sub"
+check "exec --cell: env of the box, the cell, then -e" test "$(cell_out p0-a one -e E2E_ENV=x -- sh -c 'echo $E2E_ENV $CELLVAR $BENTO_CELL $DOCKER_HOST')" = "x c1 one unix:///var/run/cells/one/docker.sock"
+check "exec --cell: the cell's own network namespace" sh -c "test \"\$('$B' exec p0-a --cell one -- readlink /proc/self/ns/net </dev/null)\" != \"\$('$B' exec p0-a -- readlink /proc/self/ns/net </dev/null)\""
+check "enter --cell: bash in the cell's dir" sh -c "printf 'echo in-\$BENTO_CELL-\$PWD\nexit\n' | script -qec '$B enter p0-a --cell two' /dev/null | grep -q in-two-/workspace/two"
+expect_code "exec without --cell: the box's own namespace, as before" 0 bx p0-a -- sh -c 'test -z "$BENTO_CELL" && test "$(pwd)" = /workspace'
+for c in one two; do
+  check "$c: HTTPS out" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
+  check "$c: DNS" sh -c "'$B' exec p0-a --cell $c -- python3 -c 'import socket; socket.gethostbyname(\"example.org\")' </dev/null"
+done
+# the same loopback-only port in both
+for c in one two; do
+  bx p0-a -- sh -c "mkdir -p /bento/data/e2e-web-$c && echo served-by-$c > /bento/data/e2e-web-$c/index.html" >/dev/null 2>&1
+  cx p0-a $c -- sh -c "setsid -f python3 -m http.server 5173 --bind 127.0.0.1 --directory /bento/data/e2e-web-$c >/dev/null 2>&1" >/dev/null 2>&1
+done
+sleep 1
+for c in one two; do
+  check "$c: its own 127.0.0.1:5173" test "$(cell_out p0-a $c -- curl -sS http://127.0.0.1:5173/)" = served-by-$c
+done
+check "the box's namespace doesn't see a cell's loopback" sh -c "! '$B' exec p0-a -- curl -sS -m 2 http://127.0.0.1:5173/ </dev/null >/dev/null 2>&1"
+# docker per cell: the same published port in both
+for c in one two; do
+  expect_code "$c: docker starts on first use" 0 cx p0-a $c -- docker info
+  expect_code "$c: a container with -p 8080:80" 0 cx p0-a $c -- sh -c "docker rm -f web >/dev/null 2>&1; docker run -d --name web --restart unless-stopped -p 8080:80 -v /bento/data/e2e-web-$c:/usr/share/nginx/html:ro nginx:alpine"
+done
+sleep 2
+for c in one two; do
+  check "$c: its own container on 127.0.0.1:8080" test "$(cell_out p0-a $c -- curl -sS -m 5 http://127.0.0.1:8080/)" = served-by-$c
+  check "$c: DNS and HTTPS from a container" sh -c "'$B' exec p0-a --cell $c -- docker run --rm alpine:3 sh -c 'wget -qO- https://cache.nixos.org/nix-cache-info' </dev/null 2>/dev/null | grep -q StoreDir"
+done
+# stop: one's processes go, two's stay; the cell is usable at once
+cx p0-a one -- sh -c 'setsid -f sleep 1000 >/dev/null 2>&1' >/dev/null 2>&1
+cx p0-a two -- sh -c 'setsid -f sleep 1001 >/dev/null 2>&1' >/dev/null 2>&1
+expect_code "cell rm without --force refuses while processes run" 125 bento cell rm p0-a one
+expect_code "cell stop" 0 bento cell stop p0-a one
+check "... one's processes are gone" sh -c "! '$B' exec p0-a -- pgrep -f '[s]leep 1000|[h]ttp.server 5173 --bind 127.0.0.1 --directory /bento/data/e2e-web-one' </dev/null >/dev/null 2>&1"
+check "... and its dockerd" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null 2>&1"
+check "... two's stay" sh -c "'$B' exec p0-a -- pgrep -f '[s]leep 1001' </dev/null >/dev/null && test \"\$('$B' exec p0-a --cell two -- curl -sS http://127.0.0.1:8080/ </dev/null)\" = served-by-two"
+check "... one works again at once (its docker too)" test "$(cell_out p0-a one -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
+expect_code "cell stop of a missing cell is 121" 121 bento cell stop p0-a nope
+# a restart: both cells and their images come back
+expect_code "restart with cells" 0 bento restart p0-a
+check "after a restart: both cells" test "$("$B" cell ls p0-a)" = "one  up  /workspace/one
+two  up  /workspace/two"
+for c in one two; do
+  check "after a restart: $c's images" test "$(cell_out p0-a $c -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
+  check "after a restart: $c's container with a restart policy" test "$(cell_out p0-a $c -- curl -sS -m 10 --retry 5 --retry-connrefused http://127.0.0.1:8080/)" = served-by-$c
+  check "after a restart: $c's DNS and HTTPS" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
+done
+expect_code "stop the box" 0 bento stop p0-a
+check "cell ls of a stopped box: down, without booting it" sh -c "test \"\$('$B' cell ls p0-a --json)\" = '[{\"name\":\"one\",\"dir\":\"/workspace/one\",\"state\":\"down\"},{\"name\":\"two\",\"dir\":\"/workspace/two\",\"state\":\"down\"}]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+expect_code "cell stop on a stopped box: 0" 0 bento cell stop p0-a one
+check "... without booting it" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+bento start p0-a >/dev/null 2>&1
+# rm: everything of one goes, two stays
+expect_code "cell rm --force" 0 bento cell rm p0-a one --force
+check "... its dir, record, docker data and namespace are gone" sh -c "'$B' exec p0-a -- sh -c 'test ! -e /workspace/one && test ! -e /bento/data/cells/one && test ! -e /var/run/netns/one && test ! -e /var/run/cells/one' </dev/null"
+check "... cell ls shows two only" test "$("$B" cell ls p0-a)" = "two  up  /workspace/two"
+# (a box boot starts no dockerd: its containers come back once docker is used)
+check "... two still serves" test "$(cell_out p0-a two -- sh -c 'docker ps -q >/dev/null; curl -sS -m 10 --retry 5 --retry-connrefused http://127.0.0.1:8080/')" = served-by-two
+expect_code "cell rm of a missing cell is 121" 121 bento cell rm p0-a one
+expect_code "cell rm --force of a missing cell is 0" 0 bento cell rm p0-a one --force
+expect_code "a new cell gets a fresh dir" 0 bento cell create p0-a one
+check "... empty" test "$(cell_out p0-a one -- sh -c 'ls -A | wc -l')" = 0
 
 section "ports"
 for b in p0-a p0-b; do

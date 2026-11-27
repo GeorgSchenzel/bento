@@ -389,12 +389,7 @@ fn parse_entries(what: &str, v: Value, home: &Path) -> Result<Vec<Entry>> {
 
 /// Guest paths bento itself owns or that would hide the data disk.
 fn check_guest_path(what: &str, guest: &Path, home: &Path) -> Result<()> {
-    for exact in [
-        Path::new("/"),
-        Path::new("/workspace"),
-        home,
-        Path::new("/var/lib/docker"),
-    ] {
+    for exact in [Path::new("/"), Path::new("/workspace"), home] {
         if guest == exact {
             bail!("{what} '{}': would hide a data disk dir", guest.display());
         }

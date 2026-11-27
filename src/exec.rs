@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
 use crate::fail;
-use crate::guest::{BASH, RUN};
+use crate::guest::{self, BASH, NSENTER, RUN};
 
 pub struct Output {
     pub code: i32,
@@ -217,6 +217,25 @@ pub struct Command {
     pub env: Vec<(String, String)>,
     pub stdin: bool,
     pub tty: bool,
+    /// A cell: the command runs in its network namespace.
+    pub cell: Option<String>,
+}
+
+/// The program and arguments that run a caller's command through bento-run,
+/// in a cell's network namespace when it has one (`nsenter --net` execs
+/// bento-run in place: same process, same exit codes).
+pub fn program(cmd: &Command) -> (&'static str, Vec<String>) {
+    let mut argv = match &cmd.cell {
+        Some(cell) => vec![
+            format!("--net={}", guest::cell_netns(cell)),
+            "--".to_string(),
+            RUN.to_string(),
+        ],
+        None => vec![],
+    };
+    argv.push(cmd.cwd.clone());
+    argv.extend(cmd.argv.iter().cloned());
+    (if cmd.cell.is_some() { NSENTER } else { RUN }, argv)
 }
 
 /// The exit code `bento exec` returns for the command's code as msb
@@ -242,12 +261,11 @@ pub fn failed_code(kind: ExecFailureKind) -> u8 {
 pub async fn run(sb: &Sandbox, cmd: Command) -> Result<u8> {
     // bento-run changes to the dir itself: msb would fail the spawn with
     // ENOENT (127) for a missing one, and the contract says 125
-    let mut argv = vec![cmd.cwd.clone()];
-    argv.extend(cmd.argv.iter().cloned());
+    let (prog, mut argv) = program(&cmd);
     let env = cmd.env.clone();
     let (stdin, tty) = (cmd.stdin, cmd.tty);
     let mut handle = sb
-        .exec_stream_with(RUN, move |o| {
+        .exec_stream_with(prog, move |o| {
             let o = o
                 .args(std::mem::take(&mut argv))
                 .envs(env)
@@ -406,6 +424,36 @@ mod tests {
         assert_eq!(failed_code(ExecFailureKind::NotFound), 127);
         assert_eq!(failed_code(ExecFailureKind::PermissionDenied), 126);
         assert_eq!(failed_code(ExecFailureKind::BadCwd), fail::OTHER);
+    }
+
+    #[test]
+    fn cell_commands_enter_the_cells_namespace() {
+        let mut cmd = Command {
+            argv: vec!["ls".into(), "-l".into()],
+            cwd: "/workspace/c1".into(),
+            env: vec![],
+            stdin: false,
+            tty: false,
+            cell: None,
+        };
+        assert_eq!(
+            program(&cmd),
+            (RUN, vec!["/workspace/c1".into(), "ls".into(), "-l".into()])
+        );
+        cmd.cell = Some("c1".into());
+        let (prog, argv) = program(&cmd);
+        assert_eq!(prog, NSENTER);
+        assert_eq!(
+            argv,
+            [
+                "--net=/var/run/netns/c1",
+                "--",
+                RUN,
+                "/workspace/c1",
+                "ls",
+                "-l"
+            ]
+        );
     }
 
     #[test]

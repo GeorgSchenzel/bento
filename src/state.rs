@@ -1,6 +1,6 @@
 //! bento's record of each box, under `$BENTO_HOME/boxes/<name>/`: `box.json`
-//! (its address, its `create -e` env, what its last boot applied) and
-//! `disk.img`, its data disk. The box itself never sees this dir.
+//! (its address, its `create -e` env, what its last boot applied, its cells'
+//! names) and `disk.img`, its data disk. The box itself never sees this dir.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -39,6 +39,10 @@ pub struct BoxState {
     /// What the last boot applied; None before the first.
     pub boot: Option<Boot>,
     pub ports: Ports,
+    /// The box's cells as last seen, so `cell ls` never boots it (their
+    /// records are on the data disk).
+    #[serde(default)]
+    pub cells: BTreeSet<String>,
 }
 
 /// The global config's part a boot fixes until the next one.
@@ -226,6 +230,7 @@ pub mod tests {
             phase: Phase::Ready,
             boot: None,
             ports: Ports::default(),
+            cells: BTreeSet::from(["c1".to_string()]),
         }
     }
 
@@ -239,7 +244,12 @@ pub mod tests {
         save(i, &record("b", Ipv4Addr::new(127, 77, 0, 3))).unwrap();
         std::fs::create_dir_all(i.boxes_dir().join("Not_A_Box")).unwrap();
         assert_eq!(load(i, "a").unwrap(), Some(a));
-        assert_eq!(names(i).unwrap(), ["a", "b"]);
+        // a record from before cells reads as having none
+        let old = r#"{"name":"o","msb_name":"t-o","ip":"127.77.0.9","env":[],"phase":"ready","boot":null,"ports":{"declared":[],"published":[],"busy":[]}}"#;
+        std::fs::create_dir_all(i.box_dir("o")).unwrap();
+        std::fs::write(record_path(i, "o"), old).unwrap();
+        assert!(load(i, "o").unwrap().unwrap().cells.is_empty());
+        assert_eq!(names(i).unwrap(), ["a", "b", "o"]);
         let used = used_ips(i).unwrap();
         let range = Loopback::parse("127.77.0.0/24").unwrap();
         assert_eq!(pick_ip(&range, &used), Some(Ipv4Addr::new(127, 77, 0, 2)));

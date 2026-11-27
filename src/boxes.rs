@@ -138,6 +138,7 @@ pub async fn create(
             phase: Phase::Creating,
             boot: None,
             ports: Ports::default(),
+            cells: Default::default(),
         };
         let lock = Lock::box_lock(instance, name)?;
         state::save(instance, &st)?;
@@ -238,17 +239,28 @@ pub async fn ensure_running(
     name: &str,
     no_start: bool,
 ) -> Result<(Sandbox, BoxState, Config)> {
+    let (sb, st, config, _lock) = ensure_running_locked(instance, name, no_start).await?;
+    Ok((sb, st, config))
+}
+
+/// `ensure_running`, keeping the box's lock: for the cell commands, which
+/// change the box while it must stay up and record its cells.
+pub async fn ensure_running_locked(
+    instance: &Instance,
+    name: &str,
+    no_start: bool,
+) -> Result<(Sandbox, BoxState, Config, Lock)> {
     names::check_box(name)?;
     load_box(instance, name)?;
     let config = config_strict(instance)?;
-    let _lock = Lock::box_lock(instance, name)?;
+    let lock = Lock::box_lock(instance, name)?;
     let mut st = load_box(instance, name)?;
     check_ready(&st)?;
     if let Some(sb) = running_handle(&st).await? {
         if !initialized(&sb).await {
             init(instance, &config, &mut st, &sb).await?;
         }
-        return Ok((sb, st, config));
+        return Ok((sb, st, config, lock));
     }
     if no_start {
         return Err(fail(
@@ -257,7 +269,19 @@ pub async fn ensure_running(
         ));
     }
     let sb = boot(instance, &config, &mut st).await?;
-    Ok((sb, st, config))
+    Ok((sb, st, config, lock))
+}
+
+/// The box's record, and the box when it runs (and has finished booting);
+/// never boots it.
+pub async fn if_running(instance: &Instance, name: &str) -> Result<(BoxState, Option<Sandbox>)> {
+    names::check_box(name)?;
+    let st = load_box(instance, name)?;
+    let sb = match running_handle(&st).await? {
+        Some(sb) if initialized(&sb).await => Some(sb),
+        _ => None,
+    };
+    Ok((st, sb))
 }
 
 // -------------------------------------------------------------------- boot
@@ -772,6 +796,7 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                         phase: Phase::Ready,
                         boot: None,
                         ports: Ports::default(),
+                        cells: Default::default(),
                     });
                     halt(&fake, sb.as_ref()).await
                 };

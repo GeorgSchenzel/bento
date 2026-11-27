@@ -1,16 +1,17 @@
 # bento
 
 Local [microsandbox](https://microsandbox.dev) VMs for coding agents: each
-**box** has its own data disk (the workspace, HOME, docker), its own
-loopback address for published ports, channels to host unix sockets, git
-credentials, and the shared nix store. No host dir is ever mounted
+**box** has its own data disk (the workspace, HOME, its cells' docker), its
+own loopback address for published ports, channels to host unix sockets, git
+credentials, and the shared nix store. A box holds **cells**: light
+sandboxes, one per stew, each with its own dir, network namespace and dockerd. No host dir is ever mounted
 read-write: files go in and out with `bento cp` or `bento exec`. bento knows
 nothing of repos or agents; agents are tools and config files (see the
 home-manager presets).
 
 The interface (commands, flags, exit codes, `--json`, the config and
-`bento.yaml`) is `contracts.md` v2 in the stew notes; this README is a
-summary.
+`bento.yaml`) is `contracts.md` v2 in the stew notes, with cells and the
+proxy in `CELLS.md`; this README is a summary.
 
 Linux (x86_64, aarch64) with KVM. macOS is for later.
 
@@ -22,8 +23,12 @@ bento start <name> [--json]              boot a stopped box
 bento restart <name> [--json]            stop + start: applies pending ports and a changed config
 bento stop <name>                        processes get SIGHUP, then SIGKILL after 5 s
 bento rm <name> [--force]                the box, its data disk and its state
-bento exec <name> [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
-bento enter <name> [--no-start] [-w dir] bash in the box
+bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
+bento enter <name> [--cell <cell>] [--no-start] [-w dir]   bash in the box or the cell
+bento cell create <name> <cell> [-e K=V]… [--json]   boots the box if it is stopped
+bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir
+bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
+bento cell ls <name> [--json]            never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]
 bento ports <name> [--json]              declared ports, published/busy/pending
@@ -31,8 +36,8 @@ bento claude|opencode <name> [args…]     exec -i -t -- <agent> …
 bento install | builder [restart|rm]     operator commands
 ```
 
-Exit codes: 120 usage, 121 no such box, 122 not running with `--no-start`,
-123 name exists, 125 any other bento failure; `exec` passes the command's
+Exit codes: 120 usage, 121 no such box or cell, 122 not running with
+`--no-start`, 123 name exists, 125 any other bento failure; `exec` passes the command's
 code through (126/127 not executable/found, 128+n killed by signal n).
 
 ## How it works
@@ -44,10 +49,23 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   `exec`, with their own GC roots; the embedded tools (`tools/flake.nix`) hold
   what bento itself needs in a box.
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
-  mounted at `/bento/data`; every boot binds its `workspace`, `home` and
-  `docker` dirs to `/workspace`, HOME (the host's HOME path) and
-  `/var/lib/docker`. It survives stop/start and recreates; `rm` deletes it.
-  The rootfs is reset when a box is recreated (its global config changed).
+  mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
+  to `/workspace` and HOME (the host's HOME path). It survives stop/start and
+  recreates; `rm` deletes it. The rootfs is reset when a box is recreated (its
+  global config changed).
+- **Cells** (`tools/bento-cell.sh`, in the box): a record and docker data
+  under `/bento/data/cells/<cell>/`, the dir `/workspace/<cell>`, a network
+  namespace `/var/run/netns/<cell>` with a veth pair (a /30 from 10.200/16)
+  and NAT out through the box's interface. `exec --cell` enters it with
+  `nsenter --net` (default dir `/workspace/<cell>`, env plus the cell's
+  `create -e`, `DOCKER_HOST` and `BENTO_CELL`); what it starts stays there.
+  Each cell has its own dockerd, started on the first connection to its
+  socket (`tools/bento-dockerd.py` hands dockerd the listening socket) with
+  pools outside 172.16/12; there is no box-level dockerd. Names: a dnsmasq on
+  `10.199.0.1` forwards to msb's gateway, and the box's `/etc/resolv.conf`
+  points at it, for every cell and container. Every boot makes the NAT, the
+  resolver and each recorded cell again; docker data and images stay on the
+  disk.
 - **Ports**: `/workspace/bento.yaml` and `/workspace/<repo>/bento.yaml`
   (`ports: [5173]`), published at `<box ip>:<port>` when the box boots. msb
   publishes ports only at a boot, so a port declared later is `pending` until

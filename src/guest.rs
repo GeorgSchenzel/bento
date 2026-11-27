@@ -14,6 +14,10 @@ pub const EXTRA: &str = "/nix/var/nix/gcroots/bento/extra";
 /// The command wrapper every `exec` runs through (tools/bento-run.c).
 pub const RUN: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-run";
 pub const BASH: &str = "/nix/var/nix/gcroots/bento/tools/bin/bash";
+/// How `exec --cell` enters a cell's network namespace (util-linux).
+pub const NSENTER: &str = "/nix/var/nix/gcroots/bento/tools/bin/nsenter";
+/// Cells in the box (tools/bento-cell.sh).
+pub const CELL_TOOL: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-cell";
 
 /// The data disk, as msb mounts it; its subdirs are bound at boot.
 pub const DATA: &str = "/bento/data";
@@ -29,7 +33,21 @@ pub const SYS: &str = "/run/bento-sys";
 pub const NIX_SOCK: &str = "/run/bento-sys/nix.sock";
 pub const GITCONFIG: &str = "/etc/bento/gitconfig";
 pub const WORKSPACE: &str = "/workspace";
-pub const DOCKER_ROOT: &str = "/var/lib/docker";
+
+/// A cell's dir.
+pub fn cell_dir(cell: &str) -> String {
+    format!("{WORKSPACE}/{cell}")
+}
+
+/// A cell's network namespace (in a box /var/run is its own tmpfs, not /run).
+pub fn cell_netns(cell: &str) -> String {
+    format!("/var/run/netns/{cell}")
+}
+
+/// A cell's DOCKER_HOST (bento-dockerd listens there).
+pub fn cell_docker_host(cell: &str) -> String {
+    format!("unix:///var/run/cells/{cell}/docker.sock")
+}
 
 /// Path of a `files` entry's msb mount.
 pub fn file_mount(i: usize) -> String {
@@ -156,7 +174,8 @@ pub struct BootInput<'a> {
 
 /// Runs as root at every boot, before anything else: binds the data disk's
 /// dirs and the read-only files, writes git's config, starts the channel
-/// shims, nix forwarding and dockerd, and returns once each answers.
+/// shims and nix forwarding, brings up the cells (bento-cell boot: NAT, the
+/// resolver, every cell with a record), and returns once each answers.
 pub fn boot_script(input: &BootInput) -> String {
     let c = input.config;
     let home = input.home.display().to_string();
@@ -169,11 +188,10 @@ mkdir -p "$S" {CHANNELS} /etc/bento
 ismnt() {{ findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }}
 fail() {{ echo "bento: $1" >&2; [ -n "${{2:-}}" ] && tail -n 20 "$2" >&2; exit 1; }}
 ismnt {DATA} || fail "the data disk is not mounted at {DATA}"
-mkdir -p {DATA}/workspace {DATA}/home {DATA}/docker
+mkdir -p {DATA}/workspace {DATA}/home
 bindto() {{ mkdir -p "$2"; ismnt "$2" || mount --bind "$1" "$2"; }}
 bindto {DATA}/workspace {WORKSPACE}
 bindto {DATA}/home {home}
-bindto {DATA}/docker {DOCKER_ROOT}
 rofile() {{
   if [ "$3" = dir ]; then mkdir -p "$2"; else mkdir -p "$(dirname "$2")"; [ -e "$2" ] || : > "$2"; fi
   ismnt "$2" || {{ mount --bind "$1" "$2" && mount -o remount,bind,ro "$2"; }} || fail "can't mount $2"
@@ -225,15 +243,17 @@ rofile() {{
         ));
     }
     // /run and /var/run are plain rootfs dirs (msb mounts no tmpfs; /run
-    // holds msb's own files), so dockerd's pidfile and socket in /var/run
-    // outlive a stop: on the next boot the stale pid belongs to another
-    // process and dockerd refuses to start. A tmpfs on /var/run (docker's
-    // only) starts it empty at every boot. The image has no /var/run.
+    // holds msb's own files), so pidfiles and sockets there would outlive a
+    // stop: on the next boot a stale pid belongs to another process. A tmpfs
+    // on /var/run (the cells' namespaces, docker sockets and pids) starts it
+    // empty at every boot. The image has no /var/run. The cells come up
+    // after msb wrote /etc/resolv.conf (bento-cell points it at the in-box
+    // resolver).
     s.push_str(&format!(
         r#"rm -f {NIX_SOCK}
 setsid -f socat UNIX-LISTEN:{NIX_SOCK},fork TCP:host.microsandbox.internal:{port} </dev/null >"$S/nix-fwd.log" 2>&1
 mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
-setsid -f dockerd --data-root {DOCKER_ROOT} </dev/null >"$S/dockerd.log" 2>&1
+{CELL_TOOL} boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
 "#,
         port = c.instance.nix_port
     ));
@@ -246,7 +266,6 @@ setsid -f dockerd --data-root {DOCKER_ROOT} </dev/null >"$S/dockerd.log" 2>&1
     }
     s.push_str(
         r#"i=0; until timeout 10 nix store info >/dev/null 2>"$S/nix-check.log"; do i=$((i+1)); [ $i -gt 50 ] && fail "the builder's nix daemon doesn't answer" "$S/nix-check.log"; sleep 0.2; done
-i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 150 ] && fail "dockerd didn't start" "$S/dockerd.log"; sleep 0.2; done
 "#,
     );
     s
@@ -405,14 +424,14 @@ git: {github.com: /t1, gitlab.com: /t2}
         assert!(s.contains("VSOCK-CONNECT:2:6001,"));
         assert!(s.contains("TCP:host.microsandbox.internal:17760"));
         assert!(s.contains("-b 32768"));
-        assert!(s.contains("dockerd --data-root /var/lib/docker"));
-        assert!(s.contains("docker info"));
-        // dockerd's pidfile never outlives a boot: a fresh /var/run first,
-        // made where the image has none
+        // no box-level dockerd: docker runs per cell
+        assert!(!s.contains("dockerd") && !s.contains("/var/lib/docker"));
+        // the cells' pids and sockets never outlive a boot: a fresh /var/run
+        // first, made where the image has none
         let run = s
             .find("mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run")
             .unwrap();
-        assert!(run < s.find("setsid -f dockerd").unwrap());
+        assert!(run < s.find("bento-cell boot").unwrap());
         // binds happen before files (which may lie in HOME) and before services
         let home = s.find("bindto /bento/data/home '/home/u'").unwrap();
         let files = s.find("rofile /bento/files/0").unwrap();

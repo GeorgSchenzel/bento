@@ -27,6 +27,17 @@ use crate::{names, store, util};
 const FLAKE: &str = include_str!("../tools/flake.nix");
 const FLAKE_LOCK: &str = include_str!("../tools/flake.lock");
 const RUN_C: &str = include_str!("../tools/bento-run.c");
+const CELL_SH: &str = include_str!("../tools/bento-cell.sh");
+const DOCKERD_PY: &str = include_str!("../tools/bento-dockerd.py");
+
+/// The tools flake's files, written to /bento/flake in the builder.
+const FLAKE_FILES: &[(&str, &str)] = &[
+    ("flake.nix", FLAKE),
+    ("flake.lock", FLAKE_LOCK),
+    ("bento-run.c", RUN_C),
+    ("bento-cell.sh", CELL_SH),
+    ("bento-dockerd.py", DOCKERD_PY),
+];
 
 /// msb's default bind quota (4 GiB) would fail a cold build with ENOSPC.
 const STORE_QUOTA_MIB: u32 = 256 * 1024;
@@ -57,7 +68,8 @@ nohup __TOOLS__/bin/socat TCP-LISTEN:__PORT__,reuseaddr,fork \
 "#;
 
 fn tools_hash() -> String {
-    util::fingerprint(&[FLAKE, FLAKE_LOCK, RUN_C])
+    let files: Vec<&str> = FLAKE_FILES.iter().flat_map(|(n, c)| [*n, *c]).collect();
+    util::fingerprint(&files)
 }
 
 /// Everything the running builder depends on; a change recreates it.
@@ -182,9 +194,11 @@ impl<'a> Builder<'a> {
             .context("creating the builder")?;
         util::record_dns(&self.dns_file());
         sb.shell("mkdir -p /bento/flake").await?;
-        sb.fs().write("/bento/flake/flake.nix", FLAKE).await?;
-        sb.fs().write("/bento/flake/flake.lock", FLAKE_LOCK).await?;
-        sb.fs().write("/bento/flake/bento-run.c", RUN_C).await?;
+        for (name, content) in FLAKE_FILES {
+            sb.fs()
+                .write(&format!("/bento/flake/{name}"), *content)
+                .await?;
+        }
         let script = START
             .replace("__HASH__", &tools_hash())
             .replace("__TOOLS__", TOOLS)
@@ -220,9 +234,13 @@ impl<'a> Builder<'a> {
             .context("connecting to the builder")?;
         for (name, flake) in todo {
             eprintln!("bento: builder: building tool {name} ({flake})");
-            util::run_streamed(&sb, &format!("building tool {name}"), tool_script(name, flake))
-                .await
-                .map_err(|e| crate::fail::fail(crate::fail::OTHER, format!("{e:#}")))?;
+            util::run_streamed(
+                &sb,
+                &format!("building tool {name}"),
+                tool_script(name, flake),
+            )
+            .await
+            .map_err(|e| crate::fail::fail(crate::fail::OTHER, format!("{e:#}")))?;
         }
         Ok(())
     }
@@ -256,8 +274,8 @@ fn tool_current(nix: &Path, name: &str, flake: &str) -> bool {
     let built = std::fs::read_to_string(rel(&format!("/nix/var/bento/extra/{name}.ref")));
     let root = rel(&format!("{EXTRA}/{name}"));
     // msb keeps the builder's symlinks as regular files holding the target.
-    let target = std::fs::read_link(&root)
-        .or_else(|_| std::fs::read_to_string(&root).map(PathBuf::from));
+    let target =
+        std::fs::read_link(&root).or_else(|_| std::fs::read_to_string(&root).map(PathBuf::from));
     let target_ok = target.is_ok_and(|t| {
         t.strip_prefix("/nix/")
             .is_ok_and(|inside| nix.join(inside).exists())

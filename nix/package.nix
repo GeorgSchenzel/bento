@@ -56,16 +56,15 @@ rustPlatform.buildRustPackage {
   pname = "bento";
   version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
 
-  # builder.rs embeds the tools flake, its lock and bento-run.c
+  # builder.rs embeds the tools flake and its files (bento-run.c, the cell
+  # scripts)
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
       ../src
-      ../tools/flake.nix
-      ../tools/flake.lock
-      ../tools/bento-run.c
+      ../tools
     ];
   };
 
