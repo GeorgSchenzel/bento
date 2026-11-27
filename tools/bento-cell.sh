@@ -3,13 +3,14 @@
 # namespaces, by the boot script (`boot`) and by bento's `cell` commands and
 # `exec --cell` (the rest).
 #
-#   bento-cell boot                   at every boot: NAT, the resolver, every cell with a record
+#   bento-cell boot <proxy port>      at every boot: NAT, the resolver, the proxy, every cell with a record
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
 #   bento-cell up <cell>              (re)make its namespace, veth and docker socket
 #   bento-cell env <cell>             make sure it's up, print its env (K=V\0…)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes run in it
 #   bento-cell ls                     one name per line
+#   bento-cell ports <cell>           its declared ports (bento-proxy ports)
 #
 # Exit codes: 3 no such cell, 4 it exists, 5 busy, 1 anything else.
 #
@@ -27,8 +28,9 @@ CELLS=/bento/data/cells
 RUN=/var/run/cells
 NETNS=/var/run/netns
 WS=/workspace
-# the in-box resolver, on a dummy interface every cell reaches through its
-# default route; outside 172.16/12 (msb's guest and gateway)
+# the in-box resolver and the proxy's in-box address, on a dummy interface
+# every cell reaches through its default route; outside 172.16/12 (msb's
+# guest and gateway)
 DNS=10.199.0.1
 
 die() {
@@ -93,8 +95,9 @@ table ip bento {
 EOF
 }
 
-# dnsmasq on $DNS, forwarding to msb's gateway (which answers DNS), and the
-# box's /etc/resolv.conf pointed at it: msb writes that file at every boot, and
+# dnsmasq on $DNS: `*.stew` is $DNS itself (the proxy listens on every
+# address of this namespace), the rest goes to msb's gateway (which answers
+# DNS). The box's /etc/resolv.conf points at it: msb writes that file at every boot, and
 # it is what every namespace reads (`nsenter --net` keeps the box's /etc) and
 # what each cell's dockerd copies into its containers.
 resolver() {
@@ -110,12 +113,27 @@ bind-interfaces
 no-resolv
 no-hosts
 server=$gw
+address=/stew/$DNS
 user=root
 pid-file=$RUN/dnsmasq.pid
 log-facility=$RUN/dnsmasq.log
 EOF
   alive "$RUN/dnsmasq.pid" || dnsmasq --conf-file="$RUN/dnsmasq.conf" 9>&-
   printf 'nameserver %s\n' "$DNS" >/etc/resolv.conf
+}
+
+# bento-proxy on $1, in this namespace, on every address: the host reaches it
+# through msb's published port, cells and containers through $DNS.
+proxy() {
+  local i
+  alive "$RUN/proxy.pid" && return 0
+  setsid bento-proxy serve --port "$1" </dev/null >>"$RUN/proxy.log" 2>&1 9>&- &
+  echo $! >"$RUN/proxy.pid"
+  for ((i = 0; i < 100; i++)); do
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+    sleep 0.05
+  done
+  die "the proxy doesn't listen on $1 (see $RUN/proxy.log)"
 }
 
 up() {
@@ -235,9 +253,11 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
   boot)
+    [[ ${1:-} =~ ^[0-9]+$ ]] || die "usage: bento-cell boot <proxy port>"
     mkdir -p "$RUN" "$CELLS"
     nat
     resolver
+    proxy "$1"
     # a cell that doesn't come up doesn't fail the boot: its next exec tries
     # again and says why
     for c in $(names); do
@@ -297,7 +317,11 @@ case $cmd in
   ls)
     names
     ;;
+  ports)
+    need "${1:-}"
+    exec bento-proxy ports "$1"
+    ;;
   *)
-    die "usage: bento-cell boot|create|up|env|stop|rm|ls …"
+    die "usage: bento-cell boot|create|up|env|stop|rm|ls|ports …"
     ;;
 esac

@@ -29,6 +29,7 @@ const FLAKE_LOCK: &str = include_str!("../tools/flake.lock");
 const RUN_C: &str = include_str!("../tools/bento-run.c");
 const CELL_SH: &str = include_str!("../tools/bento-cell.sh");
 const DOCKERD_PY: &str = include_str!("../tools/bento-dockerd.py");
+const PROXY_PY: &str = include_str!("../tools/bento-proxy.py");
 
 /// The tools flake's files, written to /bento/flake in the builder.
 const FLAKE_FILES: &[(&str, &str)] = &[
@@ -37,6 +38,7 @@ const FLAKE_FILES: &[(&str, &str)] = &[
     ("bento-run.c", RUN_C),
     ("bento-cell.sh", CELL_SH),
     ("bento-dockerd.py", DOCKERD_PY),
+    ("bento-proxy.py", PROXY_PY),
 ];
 
 /// msb's default bind quota (4 GiB) would fail a cold build with ENOSPC.

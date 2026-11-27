@@ -2,7 +2,7 @@
 
 Local [microsandbox](https://microsandbox.dev) VMs for coding agents: each
 **box** has its own data disk (the workspace, HOME, its cells' docker), its
-own loopback address for published ports, channels to host unix sockets, git
+own loopback address for its HTTP proxy, channels to host unix sockets, git
 credentials, and the shared nix store. A box holds **cells**: light
 sandboxes, one per stew, each with its own dir, network namespace and dockerd. No host dir is ever mounted
 read-write: files go in and out with `bento cp` or `bento exec`. bento knows
@@ -20,7 +20,7 @@ Linux (x86_64, aarch64) with KVM. macOS is for later.
 ```
 bento create <name> [-e K=V]… [--json]   make a box and boot it once
 bento start <name> [--json]              boot a stopped box
-bento restart <name> [--json]            stop + start: applies pending ports and a changed config
+bento restart <name> [--json]            stop + start: applies a changed config
 bento stop <name>                        processes get SIGHUP, then SIGKILL after 5 s
 bento rm <name> [--force]                the box, its data disk and its state
 bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
@@ -29,9 +29,9 @@ bento cell create <name> <cell> [-e K=V]… [--json]   boots the box if it is st
 bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
 bento cell ls <name> [--json]            never boots the box
+bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]
-bento ports <name> [--json]              declared ports, published/busy/pending
 bento claude|opencode <name> [args…]     exec -i -t -- <agent> …
 bento install | builder [restart|rm]     operator commands
 ```
@@ -66,10 +66,18 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   points at it, for every cell and container. Every boot makes the NAT, the
   resolver and each recorded cell again; docker data and images stay on the
   disk.
-- **Ports**: `/workspace/bento.yaml` and `/workspace/<repo>/bento.yaml`
-  (`ports: [5173]`), published at `<box ip>:<port>` when the box boots. msb
-  publishes ports only at a boot, so a port declared later is `pending` until
-  `bento restart`. A port busy on the host is skipped with a warning.
+- **Proxy** (`tools/bento-proxy.py`): one port (`proxy.port`, default 7080),
+  published at boot on the box's loopback address; nothing else of a box is
+  published. `http://<label>.<stew>.stew:<port>/` reaches `127.0.0.1:<port>`
+  in a cell's namespace (loopback-only dev servers too), websockets included:
+  `<stew>` is a cell's name or the part after its last `-` when unique,
+  `<label>` a port, or an alias from `ports:` (`web: 8080`; the old list form
+  still reads) in `/workspace/<cell>/bento.yaml` (repo `root`) or
+  `/workspace/<cell>/<repo>/bento.yaml`, read at each request;
+  `<alias>.<repo>` picks one when two repos declare it. Unknown names are a
+  404, a port nobody listens on a 502. In the box `*.stew` resolves to the
+  proxy (the in-box resolver); on the host bento sets up no DNS: map `.stew`
+  to the box's address yourself (`curl --resolve` will do).
 - **Channels**: a vsock route per global channel, offered in the box as
   `/run/bento/<name>.sock` by a socat shim started at each boot.
 - **exec** runs every command through `bento-run` (`tools/bento-run.c`), so a

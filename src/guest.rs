@@ -175,7 +175,8 @@ pub struct BootInput<'a> {
 /// Runs as root at every boot, before anything else: binds the data disk's
 /// dirs and the read-only files, writes git's config, starts the channel
 /// shims and nix forwarding, brings up the cells (bento-cell boot: NAT, the
-/// resolver, every cell with a record), and returns once each answers.
+/// resolver, the proxy, every cell with a record), and returns once each
+/// answers.
 pub fn boot_script(input: &BootInput) -> String {
     let c = input.config;
     let home = input.home.display().to_string();
@@ -253,9 +254,10 @@ rofile() {{
         r#"rm -f {NIX_SOCK}
 setsid -f socat UNIX-LISTEN:{NIX_SOCK},fork TCP:host.microsandbox.internal:{port} </dev/null >"$S/nix-fwd.log" 2>&1
 mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
-{CELL_TOOL} boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
+{CELL_TOOL} boot {proxy} >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
 "#,
-        port = c.instance.nix_port
+        port = c.instance.nix_port,
+        proxy = c.proxy.port,
     ));
     for (ch, _) in c.channel_ports() {
         let sock = format!("{CHANNELS}/{}.sock", ch.name);
@@ -431,7 +433,7 @@ git: {github.com: /t1, gitlab.com: /t2}
         let run = s
             .find("mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run")
             .unwrap();
-        assert!(run < s.find("bento-cell boot").unwrap());
+        assert!(run < s.find("bento-cell boot 7080 ").unwrap());
         // binds happen before files (which may lie in HOME) and before services
         let home = s.find("bindto /bento/data/home '/home/u'").unwrap();
         let files = s.find("rofile /bento/files/0").unwrap();

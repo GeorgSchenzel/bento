@@ -1,7 +1,6 @@
 //! Box lifecycle (contracts.md, Commands): create, start, restart, stop, rm,
-//! ls, ports, and the boot path every booting command goes through.
+//! ls, and the boot path every booting command goes through.
 
-use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,14 +18,13 @@ use crate::fail::{self, fail};
 use crate::guest::{self, BootInput};
 use crate::instance::Instance;
 use crate::names;
-use crate::state::{self, Boot, BoxState, Lock, Phase, Ports};
+use crate::state::{self, Boot, BoxState, Lock, Phase};
 use crate::store;
 use crate::util;
-use crate::workspace;
 
 /// Bump when what a box's msb spec means changes: recreates every box at
 /// its next boot (keeping its data disk).
-const BOX_SPEC_VERSION: &str = "box-v2.0";
+const BOX_SPEC_VERSION: &str = "box-v3.0";
 const CPUS: u8 = 4;
 const MEMORY_MIB: u32 = 8192;
 
@@ -137,7 +135,6 @@ pub async fn create(
             env,
             phase: Phase::Creating,
             boot: None,
-            ports: Ports::default(),
             cells: Default::default(),
         };
         let lock = Lock::box_lock(instance, name)?;
@@ -163,8 +160,8 @@ pub async fn create(
 
 // ------------------------------------------------------------------- start
 
-/// `start`: boots a stopped box; on a running one warns about what waits
-/// for the next boot.
+/// `start`: boots a stopped box; on a running one warns when its config
+/// changed since its boot, and does nothing.
 pub async fn start(instance: &Instance, name: &str) -> Result<BoxState> {
     names::check_box(name)?;
     load_box(instance, name)?;
@@ -176,10 +173,8 @@ pub async fn start(instance: &Instance, name: &str) -> Result<BoxState> {
         Some(sb) => {
             if !initialized(&sb).await {
                 init(instance, &config, &mut st, &sb).await?;
-            } else {
-                refresh_ports(instance, &mut st, &sb, true).await;
             }
-            warn_pending(&st, Some(&config));
+            warn_config(&st, Some(&config));
         }
         None => {
             boot(instance, &config, &mut st).await?;
@@ -197,7 +192,6 @@ pub async fn restart(instance: &Instance, name: &str) -> Result<BoxState> {
     let mut st = load_box(instance, name)?;
     check_ready(&st)?;
     if let Some(sb) = running_handle(&st).await? {
-        refresh_ports(instance, &mut st, &sb, false).await;
         halt(&st, Some(&sb)).await?;
     }
     boot(instance, &config, &mut st).await?;
@@ -329,6 +323,8 @@ struct Mounts {
     files: Vec<(String, PathBuf, bool)>,
     git: Vec<(String, PathBuf)>,
     channels: Vec<(PathBuf, u32)>,
+    /// The proxy's port, published on the box's address.
+    proxy_port: u16,
 }
 
 fn mounts(config: &Config, nix: &Path, disk: &Path) -> Result<Mounts> {
@@ -372,34 +368,26 @@ fn mounts(config: &Config, nix: &Path, disk: &Path) -> Result<Mounts> {
         files,
         git,
         channels,
+        proxy_port: config.proxy.port,
     })
 }
 
 fn spec_of(m: &Mounts) -> String {
     let desc = format!(
-        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        m.nix, m.disk, m.files, m.git, m.channels
+        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        m.nix, m.disk, m.files, m.git, m.channels, m.proxy_port
     );
     util::fingerprint(&[store::IMAGE, &desc])
 }
 
-/// Test-bind each declared port on the box's address: free ones get
-/// published, the rest are busy (msb fails a boot on a taken port).
-pub fn probe_ports(ip: Ipv4Addr, declared: &BTreeSet<u16>) -> (BTreeSet<u16>, BTreeSet<u16>) {
-    let (mut free, mut busy) = (BTreeSet::new(), BTreeSet::new());
-    let mut held = vec![];
-    for &p in declared {
-        match TcpListener::bind((ip, p)) {
-            Ok(l) => {
-                held.push(l);
-                free.insert(p);
-            }
-            Err(_) => {
-                busy.insert(p);
-            }
-        }
-    }
-    (free, busy)
+/// msb fails a boot on a host port that is taken: say which, before.
+fn check_port(ip: Ipv4Addr, port: u16) -> Result<()> {
+    TcpListener::bind((ip, port)).map(drop).map_err(|e| {
+        fail(
+            fail::OTHER,
+            format!("host port {ip}:{port} (proxy.port) is busy: {e}; the box publishes its proxy there"),
+        )
+    })
 }
 
 /// The full start path: builder and tools, disk, the msb sandbox (created,
@@ -413,20 +401,13 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     ensure_disk(&disk, config.disk_gib)?;
     let m = mounts(config, &nix, &disk)?;
     let want = spec_of(&m);
-    let (publish, busy) = probe_ports(st.ip, &st.ports.declared);
-    for p in &busy {
-        eprintln!(
-            "bento: warning: port {p}: {}:{p} is busy on the host, not published",
-            st.ip
-        );
-    }
+    check_port(st.ip, config.proxy.port)?;
     let existing = handle(&st.msb_name).await?;
     let label = existing.as_ref().map(|h| util::label(h, "bento.spec"));
     let changed = st.boot.is_some() && config_changed(st, Some(config));
     let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want, changed) {
         Plan::Start => {
             let h = existing.expect("plan Start has a sandbox");
-            set_ports(&h, st.ip, &publish).await?;
             h.start_detached()
                 .await
                 .with_context(|| format!("starting box '{}'", st.name))?
@@ -444,11 +425,9 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
                     .await
                     .with_context(|| format!("removing the old sandbox of box '{}'", st.name))?;
             }
-            create_sandbox(st, &m, &want, &publish).await?
+            create_sandbox(st, &m, &want).await?
         }
     };
-    st.ports.published = publish;
-    st.ports.busy = busy;
     if let Err(e) = init(instance, config, st, &sb).await {
         if let Ok(Some(h)) = handle(&st.msb_name).await {
             let _ = h.stop().await;
@@ -458,12 +437,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     Ok(sb)
 }
 
-async fn create_sandbox(
-    st: &BoxState,
-    m: &Mounts,
-    spec: &str,
-    publish: &BTreeSet<u16>,
-) -> Result<Sandbox> {
+async fn create_sandbox(st: &BoxState, m: &Mounts, spec: &str) -> Result<Sandbox> {
     let mut b = Sandbox::builder(st.msb_name.clone())
         .image(store::IMAGE)
         .user("0:0")
@@ -490,71 +464,12 @@ async fn create_sandbox(
     for (sock, port) in &m.channels {
         b = b.vsock(sock, *port);
     }
-    for p in publish {
-        b = b.port_bind(IpAddr::V4(st.ip), *p, *p);
-    }
+    // the proxy (bento-proxy), on the box's own address: the host alone
+    // reaches it
+    b = b.port_bind(IpAddr::V4(st.ip), m.proxy_port, m.proxy_port);
     b.create_detached()
         .await
         .with_context(|| format!("creating the sandbox of box '{}'", st.name))
-}
-
-/// Make a stopped sandbox's published ports exactly `publish` on `ip`.
-async fn set_ports(h: &SandboxHandle, ip: Ipv4Addr, publish: &BTreeSet<u16>) -> Result<()> {
-    let current: Vec<microsandbox_types::PublishedPortSpec> = h
-        .config()
-        .map(|c| c.spec.network.ports.clone())
-        .unwrap_or_default();
-    let want: Vec<microsandbox_types::PublishedPortSpec> = publish
-        .iter()
-        .map(|p| microsandbox_types::PublishedPortSpec {
-            host_port: *p,
-            guest_port: *p,
-            host_bind: ip.to_string(),
-            ..Default::default()
-        })
-        .collect();
-    let same = current.len() == want.len()
-        && want.iter().all(|w| {
-            current.iter().any(|c| {
-                c.host_port == w.host_port
-                    && c.guest_port == w.guest_port
-                    && c.host_bind == w.host_bind
-            })
-        });
-    if same {
-        return Ok(());
-    }
-    let mut m = h.modify().next_start();
-    // msb refuses a port that is both set and removed: remove only the
-    // ones no longer wanted (setting a kept one replaces it)
-    for c in stale_ports(&current, &want) {
-        m = m.remove_port(microsandbox::sandbox::PublishedPortKey {
-            host_bind: c.host_bind.clone(),
-            host_port: c.host_port,
-            protocol: c.protocol,
-        });
-    }
-    for w in want {
-        m = m.port_mapping(w);
-    }
-    m.apply().await.context("setting the box's ports")?;
-    Ok(())
-}
-
-/// The published ports in `current` that `want` doesn't keep (same host
-/// address, port and protocol).
-fn stale_ports<'a>(
-    current: &'a [microsandbox_types::PublishedPortSpec],
-    want: &[microsandbox_types::PublishedPortSpec],
-) -> Vec<&'a microsandbox_types::PublishedPortSpec> {
-    current
-        .iter()
-        .filter(|c| {
-            !want.iter().any(|w| {
-                w.host_bind == c.host_bind && w.host_port == c.host_port && w.protocol == c.protocol
-            })
-        })
-        .collect()
 }
 
 /// The host's git identity, if it has one.
@@ -614,10 +529,9 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
         config_hash: config.boot_hash(),
         env: guest::merge_env(&[&own, &config.env]),
         env_files: config.env_files.clone(),
+        proxy_port: config.proxy.port,
     });
     state::save(instance, st)?;
-    refresh_ports(instance, st, sb, true).await;
-    warn_pending(st, None);
     Ok(())
 }
 
@@ -641,47 +555,7 @@ async fn copy_in(
     Ok(())
 }
 
-/// Re-read the workspace's `bento.yaml` files into the record. Best effort:
-/// a box that can't answer keeps what was last read. With `show`, the
-/// files' warnings are printed.
-async fn refresh_ports(instance: &Instance, st: &mut BoxState, sb: &Sandbox, show: bool) {
-    let read = tokio::time::timeout(
-        Duration::from_secs(10),
-        exec::script(sb, workspace::READ_SCRIPT, &[], &[]),
-    )
-    .await;
-    let Ok(Ok(out)) = read else {
-        eprintln!("bento: warning: couldn't read the workspace's bento.yaml files");
-        return;
-    };
-    let declared = workspace::parse_listing(&out.stdout);
-    if show {
-        for w in &declared.warnings {
-            eprintln!("bento: warning: {w}");
-        }
-    }
-    st.ports.declared = declared.ports;
-    if let Err(e) = state::save(instance, st) {
-        eprintln!("bento: warning: {e:#}");
-    }
-}
-
-fn warn_pending(st: &BoxState, config: Option<&Config>) {
-    let pending: Vec<String> = st
-        .ports
-        .declared
-        .iter()
-        .filter(|p| !st.ports.published.contains(p) && !st.ports.busy.contains(p))
-        .map(|p| p.to_string())
-        .collect();
-    if !pending.is_empty() {
-        eprintln!(
-            "bento: warning: box '{}': ports {} are pending: they're published at the next boot (`bento restart {}`)",
-            st.name,
-            pending.join(", "),
-            st.name
-        );
-    }
+fn warn_config(st: &BoxState, config: Option<&Config>) {
     if config_changed(st, config) {
         eprintln!(
             "bento: warning: box '{}': the global config changed since its boot; it applies at the next boot (`bento restart {}`)",
@@ -724,9 +598,8 @@ pub async fn stop(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     load_box(instance, name)?;
     let _lock = Lock::box_lock(instance, name)?;
-    let mut st = load_box(instance, name)?;
+    let st = load_box(instance, name)?;
     if let Some(sb) = running_handle(&st).await? {
-        refresh_ports(instance, &mut st, &sb, false).await;
         halt(&st, Some(&sb)).await?;
     }
     Ok(())
@@ -795,7 +668,6 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                         env: vec![],
                         phase: Phase::Ready,
                         boot: None,
-                        ports: Ports::default(),
                         cells: Default::default(),
                     });
                     halt(&fake, sb.as_ref()).await
@@ -811,7 +683,7 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-// ------------------------------------------------------------- ls, ports
+// --------------------------------------------------------------------- ls
 
 pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
     let config = config_lenient(instance);
@@ -835,43 +707,6 @@ pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
         }
     }
     Ok(out)
-}
-
-#[derive(Serialize)]
-pub struct PortsReport {
-    #[serde(rename = "box")]
-    pub name: String,
-    pub running: bool,
-    pub ports: Vec<workspace::PortView>,
-}
-
-pub async fn ports(instance: &Instance, name: &str) -> Result<PortsReport> {
-    names::check_box(name)?;
-    let _ = config_lenient(instance);
-    let mut st = load_box(instance, name)?;
-    let sb = running_handle(&st).await?;
-    if let Some(sb) = &sb {
-        let read = exec::script(sb, workspace::READ_SCRIPT, &[], &[]).await?;
-        let declared = workspace::parse_listing(&read.stdout);
-        for w in &declared.warnings {
-            eprintln!("bento: warning: {w}");
-        }
-        st.ports.declared = declared.ports;
-        // record it for the next boot, unless a lifecycle command is busy
-        if !Lock::box_busy(instance, name)? {
-            if let Ok(_l) = Lock::box_lock(instance, name) {
-                if let Ok(Some(mut cur)) = state::load(instance, name) {
-                    cur.ports.declared = st.ports.declared.clone();
-                    let _ = state::save(instance, &cur);
-                }
-            }
-        }
-    }
-    Ok(PortsReport {
-        name: st.name.clone(),
-        running: sb.is_some(),
-        ports: workspace::port_views(&st.ports, st.ip, sb.is_some()),
-    })
 }
 
 #[cfg(test)]
@@ -911,34 +746,15 @@ mod tests {
     }
 
     #[test]
-    fn only_dropped_ports_are_removed() {
-        let port = |p: u16| microsandbox_types::PublishedPortSpec {
-            host_port: p,
-            guest_port: p,
-            host_bind: "127.78.0.1".into(),
-            ..Default::default()
-        };
-        let current = [port(5173), port(8080)];
-        let want = [port(5173), port(9000)];
-        let stale: Vec<u16> = stale_ports(&current, &want)
-            .iter()
-            .map(|p| p.host_port)
-            .collect();
-        assert_eq!(stale, vec![8080]);
-    }
-
-    #[test]
-    fn busy_ports_are_left_out() {
+    fn a_busy_proxy_port_is_said_before_the_boot() {
         let ip = Ipv4Addr::new(127, 0, 0, 1);
         let taken = TcpListener::bind((ip, 0)).unwrap();
-        let busy_port = taken.local_addr().unwrap().port();
-        let free_port = {
-            let l = TcpListener::bind((ip, 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let (free, busy) = probe_ports(ip, &BTreeSet::from([busy_port, free_port]));
-        assert_eq!(busy, BTreeSet::from([busy_port]));
-        assert_eq!(free, BTreeSet::from([free_port]));
+        let port = taken.local_addr().unwrap().port();
+        let err = check_port(ip, port).unwrap_err();
+        assert_eq!(fail::code_of(&err), fail::OTHER);
+        assert!(format!("{err:#}").contains("proxy.port"));
+        drop(taken);
+        assert!(check_port(ip, port).is_ok());
     }
 
     #[test]
@@ -1008,6 +824,16 @@ mod tests {
         let c2 = config::parse(Some("channels: {wok: {socket: /w}}"), &inst).unwrap();
         let m2 = mounts(&c2, Path::new("/n"), Path::new("/d.img")).unwrap();
         assert_ne!(spec_of(&m), spec_of(&m2));
+        // and with the proxy's port (published at create)
+        let c3 = config::parse(Some("proxy: {port: 7081}"), &inst).unwrap();
+        let m3 = mounts(&c3, Path::new("/n"), Path::new("/d.img")).unwrap();
+        let m3b = mounts(
+            &config::Config::default(),
+            Path::new("/n"),
+            Path::new("/d.img"),
+        )
+        .unwrap();
+        assert_ne!(spec_of(&m3), spec_of(&m3b));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

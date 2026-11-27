@@ -11,7 +11,6 @@ mod names;
 mod state;
 mod store;
 mod util;
-mod workspace;
 
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -28,7 +27,7 @@ pub const CONTRACT: u32 = 2;
 #[derive(Debug, Parser)]
 #[command(
     name = "bento",
-    about = "Local VM sandboxes for agents: a box with its own disk, per-box ports, channels to host sockets, a shared nix store",
+    about = "Local VM sandboxes for agents: a box with its own disk, cells, an HTTP proxy to them, channels to host sockets, a shared nix store",
     version = concat!(env!("CARGO_PKG_VERSION"), " (contract 2)"),
     disable_help_subcommand = true
 )]
@@ -54,7 +53,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Stop, then start: applies pending ports and a changed config
+    /// Stop, then start: applies a changed config
     Restart {
         name: String,
         #[arg(long)]
@@ -120,12 +119,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// A box's declared ports and where the host reaches them
-    Ports {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
     /// `exec <name> -i -t -- claude …`
     Claude {
         name: String,
@@ -179,6 +172,14 @@ enum CellAction {
     Ls {
         #[arg(value_name = "BOX")]
         box_name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// A cell's declared ports and their URLs through the box's proxy (never boots it)
+    Ports {
+        #[arg(value_name = "BOX")]
+        box_name: String,
+        cell: String,
         #[arg(long)]
         json: bool,
     },
@@ -343,23 +344,6 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
                     if let Some(status) = builder::Builder::new(instance, &config).status().await? {
                         eprintln!("builder: {status}");
                     }
-                }
-            }
-            Ok(0)
-        }
-        Command::Ports { name, json } => {
-            let report = boxes::ports(instance, &name).await?;
-            if json {
-                print_json(&report)?;
-            } else {
-                for p in &report.ports {
-                    let state = serde_json::to_value(p.state)?;
-                    println!(
-                        "{:>5}  {:9}  {}",
-                        p.guest,
-                        state.as_str().unwrap_or(""),
-                        p.address.as_deref().unwrap_or("-")
-                    );
                 }
             }
             Ok(0)
@@ -587,6 +571,27 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
                 }
             }
         }
+        CellAction::Ports {
+            box_name,
+            cell,
+            json,
+        } => {
+            let _ = boxes::config_lenient(instance);
+            let ports = cells::ports(instance, &box_name, &cell).await?;
+            if json {
+                print_json(&ports)?;
+            } else {
+                for p in &ports {
+                    println!(
+                        "{:>5}  {:12}  {:12}  {}",
+                        p.port,
+                        p.alias.as_deref().unwrap_or("-"),
+                        p.repo,
+                        p.url
+                    );
+                }
+            }
+        }
     }
     Ok(0)
 }
@@ -806,6 +811,9 @@ mod tests {
         assert!(p(&["cell", "rm", "b", "c", "--force"]).is_ok());
         assert!(p(&["cell", "stop", "b", "c"]).is_ok());
         assert!(p(&["cell", "ls", "b", "--json"]).is_ok());
+        assert!(p(&["cell", "ports", "b", "c", "--json"]).is_ok());
+        // per-box ports are gone
+        assert!(p(&["ports", "b"]).is_err());
         assert!(p(&["cell", "create", "b"]).is_err());
         let v = p(&["--version"]).unwrap_err();
         assert_eq!(v.kind(), clap::error::ErrorKind::DisplayVersion);
@@ -831,8 +839,8 @@ mod tests {
                     ("G".into(), "g".into()),
                 ],
                 env_files: vec![("TOK".into(), d.join("tok"))],
+                proxy_port: 7080,
             }),
-            ports: Default::default(),
             cells: Default::default(),
         };
         let env = command_env(&st, &[], &[("B".into(), "exec".into())], false).unwrap();
@@ -867,8 +875,8 @@ mod tests {
                 config_hash: "h".into(),
                 env: vec![("PATH".into(), "/p".into())],
                 env_files: vec![],
+                proxy_port: 7080,
             }),
-            ports: Default::default(),
             cells: Default::default(),
         };
         let cell = [

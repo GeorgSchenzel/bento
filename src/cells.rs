@@ -155,6 +155,63 @@ pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
         .collect())
 }
 
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct PortEntry {
+    /// None: declared without one (`ports: [8080]`).
+    pub alias: Option<String>,
+    pub port: u16,
+    /// The repo whose `bento.yaml` declares it (`root`: the cell's own).
+    pub repo: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// `cell ports`: what the cell's `bento.yaml` files declare, as the proxy
+/// reads them, with their URLs. Never boots the box: a stopped box's list is
+/// empty.
+pub async fn ports(instance: &Instance, box_name: &str, cell: &str) -> Result<Vec<PortEntry>> {
+    names::check_cell(cell)?;
+    let (st, sb) = boxes::if_running(instance, box_name).await?;
+    let Some(sb) = sb else {
+        return Ok(vec![]);
+    };
+    let out = tool(&sb, box_name, &["ports", cell]).await?;
+    for w in String::from_utf8_lossy(&out.stderr).lines() {
+        eprintln!("bento: {w}");
+    }
+    let proxy_port = st.boot.as_ref().map_or(0, |b| b.proxy_port);
+    Ok(with_urls(&out.stdout, cell, proxy_port))
+}
+
+/// bento-proxy's `ports` lines, each with its URL: `<alias or port>.<cell>`,
+/// or `<alias>.<repo>.<cell>` for an alias that more than one repo declares.
+fn with_urls(lines: &[u8], cell: &str, proxy_port: u16) -> Vec<PortEntry> {
+    let mut entries: Vec<PortEntry> = String::from_utf8_lossy(lines)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let shared: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.alias.clone())
+        .filter(|a| {
+            entries
+                .iter()
+                .filter(|e| e.alias.as_ref() == Some(a))
+                .count()
+                > 1
+        })
+        .collect();
+    for e in &mut entries {
+        let label = match &e.alias {
+            Some(a) if shared.contains(a) => format!("{a}.{}", e.repo),
+            Some(a) => a.clone(),
+            None => e.port.to_string(),
+        };
+        e.url = format!("http://{label}.{cell}.stew:{proxy_port}/");
+    }
+    entries
+}
+
 /// What `exec --cell` adds to a command's env, with the cell made sure to be
 /// up: its `create -e`, then its DOCKER_HOST and BENTO_CELL.
 pub async fn enter(sb: &Sandbox, box_name: &str, cell: &str) -> Result<Vec<(String, String)>> {
@@ -192,6 +249,33 @@ mod tests {
         );
         assert!(parse_env(b"").is_empty());
         assert!(parse_env(b"noequals\0=v\0").is_empty());
+    }
+
+    #[test]
+    fn port_urls() {
+        let lines = br#"{"alias": null, "port": 8080, "repo": "root"}
+{"alias": "web", "port": 5173, "repo": "app"}
+{"alias": "api", "port": 3000, "repo": "app"}
+{"alias": "api", "port": 3001, "repo": "lib"}
+"#;
+        let urls: Vec<String> = with_urls(lines, "c1", 7080)
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "http://8080.c1.stew:7080/",
+                "http://web.c1.stew:7080/",
+                "http://api.app.c1.stew:7080/",
+                "http://api.lib.c1.stew:7080/",
+            ]
+        );
+        let e = &with_urls(lines, "c1", 7080)[0];
+        assert_eq!(
+            serde_json::to_string(e).unwrap(),
+            r#"{"alias":null,"port":8080,"repo":"root","url":"http://8080.c1.stew:7080/"}"#
+        );
     }
 
     #[test]

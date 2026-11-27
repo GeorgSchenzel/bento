@@ -84,6 +84,7 @@ in
       example = lib.literalExpression ''
         {
           channels.wok.socket = "~/.local/share/wok/wok.sock";
+          proxy.port = 7080; # each box's HTTP proxy to its cells, on the box's address
         }
       '';
     };

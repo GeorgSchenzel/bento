@@ -21,6 +21,8 @@
 
   languages.python = {
     enable = true;
+    # pyyaml: the unit tests run tools/bento-proxy.py, which reads bento.yaml
+    package = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
     directory = "e2e";
     venv.enable = true;
     uv = {

@@ -300,8 +300,6 @@ expect_code "stop" 0 bento stop p0-a
 expect_code "stop of a stopped box is 0" 0 bento stop p0-a
 check "ls shows p0-a stopped" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 expect_code "exec --no-start on a stopped box is 122" 122 bx p0-a --no-start -- true
-check "ports of a stopped box: not running, no addresses" \
-  sh -c "'$B' ports p0-a --json | grep -q '\"running\":false'"
 expect_code "start" 0 bento start p0-a
 check "after stop/start: workspace, HOME, hc's state" \
   test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
@@ -425,37 +423,47 @@ expect_code "cell rm --force of a missing cell is 0" 0 bento cell rm p0-a one --
 expect_code "a new cell gets a fresh dir" 0 bento cell create p0-a one
 check "... empty" test "$(cell_out p0-a one -- sh -c 'ls -A | wc -l')" = 0
 
-section "ports"
-for b in p0-a p0-b; do
-  bx $b -- sh -c "mkdir -p /workspace/web && echo served-by-$b > /workspace/web/index.html && printf 'ports: [5173]\n' > /workspace/bento.yaml" >/dev/null 2>&1
+section "proxy"
+IP=$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['ip'])")
+P=7080 # the default proxy.port
+expect_code "no per-box ports: \`bento ports\` is gone" 120 bento ports p0-a
+expect_code "cell create e2e-stew-k3fq" 0 bento cell create p0-a e2e-stew-k3fq
+for c in one two e2e-stew-k3fq; do
+  cx p0-a $c -- sh -c "mkdir -p app/.git lib/.git notrepo api && echo served-by-$c > index.html && echo api-of-$c > api/index.html &&
+    printf 'ports:\n  web: 5173\n  api: 5174\n' > app/bento.yaml && printf 'ports: {api: 5175}\n' > lib/bento.yaml &&
+    printf 'ports: [5176]\n' > bento.yaml && printf 'ports: {notes: 5173}\n' > notrepo/bento.yaml &&
+    setsid -f python3 -m http.server 5173 --bind 127.0.0.1 >/dev/null 2>&1 &&
+    setsid -f python3 -m http.server 5175 --bind 127.0.0.1 --directory api >/dev/null 2>&1" >/dev/null 2>&1
 done
-check "a new port is pending" sh -c "'$B' ports p0-a --json | grep -q '\"guest\":5173,\"address\":null,\"state\":\"pending\"'"
-check "start on a running box warns about pending ports" sh -c "'$B' start p0-a 2>&1 | grep -q pending"
-for b in p0-a p0-b; do
-  expect_code "restart $b publishes its ports" 0 bento restart $b
-  bx $b -- sh -c 'cd /workspace/web && setsid -f python3 -m http.server 5173 --bind 0.0.0.0 >/dev/null 2>&1' >/dev/null 2>&1
+sleep 1
+hcurl() { curl -sS -m 10 --resolve "$1:$P:$IP" "http://$1:$P/" 2>&1; }  # from the host, as a resolver rule would
+hcode() { curl -s -m 10 -o /dev/null -w '%{http_code}' --resolve "$1:$P:$IP" "http://$1:$P/"; }
+for c in one two; do
+  check "host: 5173.$c.stew reaches $c" test "$(hcurl 5173.$c.stew)" = served-by-$c
+  check "host: web.$c.stew (an alias) reaches $c" test "$(hcurl web.$c.stew)" = served-by-$c
 done
-sleep 2
-addr() { "$B" ports "$1" --json | json_get "[p['address'] for p in d['ports'] if p['guest']==$2][0]"; }
-A=$(addr p0-a 5173); Bb=$(addr p0-b 5173)
-check "two boxes serve 5173 at once ($A, $Bb)" sh -c "test '$A' != '$Bb' && curl -s http://$A/ | grep -q served-by-p0-a && curl -s http://$Bb/ | grep -q served-by-p0-b"
-check "after a restart: the workspace is intact" test "$(out_of p0-a -- cat /workspace/w)" = w
-
-IPB=${Bb%:*}
-python3 -c "import socket,time; s=socket.socket(); s.bind(('$IPB', 8081)); s.listen(); time.sleep(900)" &
-PIDS+=($!)
-sleep 0.5
-bx p0-b -- sh -c "printf 'ports: [5173, 8081]\n' > /workspace/bento.yaml" >/dev/null 2>&1
-check "a busy host port warns, doesn't fail" sh -c "'$B' restart p0-b 2>&1 | grep -q busy"
-check "the busy port shows as busy" sh -c "'$B' ports p0-b --json | grep -q '\"guest\":8081,\"address\":null,\"state\":\"busy\"'"
-
-bx p0-a -- sh -c "git init -q /workspace/repo && printf 'ports: [9000]\nextra: 1\n' > /workspace/repo/bento.yaml && mkdir -p /workspace/notrepo && printf 'ports: [9001]\n' > /workspace/notrepo/bento.yaml" >/dev/null 2>&1
-check "a repo cloned into a running box: its port is pending" sh -c "'$B' ports p0-a --json 2>/dev/null | grep -q '\"guest\":9000,\"address\":null,\"state\":\"pending\"'"
-check "an unknown key warns" sh -c "'$B' ports p0-a 2>&1 >/dev/null | grep -q 'unknown key .extra.'"
-check "a dir without .git doesn't count" sh -c "! '$B' ports p0-a --json | grep -q 9001"
+check "host: 8080.two.stew reaches two's container (docker -p in the cell)" test "$(hcurl 8080.two.stew)" = served-by-two
+check "host: the short form of a cell name" test "$(hcurl web.k3fq.stew)" = served-by-e2e-stew-k3fq
+check "an alias in two repos is refused, naming both" sh -c "test \"\$(curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/)\" != api-of-one && curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/ | grep -q 'app and lib'"
+check "... <alias>.<repo> picks one" test "$(hcurl api.lib.one.stew)" = api-of-one
+for h in nope.stew 5173.nope.stew one.stew notes.one.stew; do
+  check "an unknown name is a 404 ($h)" test "$(hcode $h)" = 404
+done
+check "a dead port is a 502" test "$(hcode 5999.one.stew)" = 502
+check "inside a cell: another cell's URL" test "$(cell_out p0-a one -- curl -sS -m 10 http://5173.two.stew:$P/)" = served-by-two
+check "inside a cell: its own alias" test "$(cell_out p0-a two -- curl -sS -m 10 http://web.two.stew:$P/)" = served-by-two
+check "inside the box's own namespace" test "$(out_of p0-a -- curl -sS -m 10 http://web.k3fq.stew:$P/)" = served-by-e2e-stew-k3fq
+check "from a container in a cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://5173.one.stew:$P/)" = served-by-one
+check "from a container in a cell, to its own cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://web.two.stew:$P/)" = served-by-two
+check "cell ports --json" test "$("$B" cell ports p0-a one --json 2>/dev/null)" = '[{"alias":null,"port":5176,"repo":"root","url":"http://5176.one.stew:7080/"},{"alias":"web","port":5173,"repo":"app","url":"http://web.one.stew:7080/"},{"alias":"api","port":5174,"repo":"app","url":"http://api.app.one.stew:7080/"},{"alias":"api","port":5175,"repo":"lib","url":"http://api.lib.one.stew:7080/"}]'
+expect_code "cell ports of a missing cell is 121" 121 bento cell ports p0-a nope
+cx p0-a one -- sh -c "printf 'ports:\n  web: 5175\n' > app/bento.yaml" >/dev/null 2>&1
+check "aliases are read at request time" test "$(hcurl web.one.stew)" = api-of-one
 expect_code "restart" 0 bento restart p0-a
-check "... and published after the restart" sh -c "'$B' ports p0-a --json | grep -q '\"guest\":9000,\"address\":\"127.*:9000\",\"state\":\"published\"'"
-check "... with the data disk intact" test "$(out_of p0-a -- cat /workspace/w)" = w
+check "after a restart: the proxy is published again" test "$(cell_out p0-a two -- docker ps -q >/dev/null; curl -sS -m 10 --retry 5 --retry-connrefused --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>&1)" = served-by-two
+expect_code "stop the box" 0 bento stop p0-a
+check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+bento start p0-a >/dev/null 2>&1
 
 section "cp"
 rm -rf "$H/out1" "$H/out2" "$H/c.txt" # a previous run's copies: cp into an existing dir nests

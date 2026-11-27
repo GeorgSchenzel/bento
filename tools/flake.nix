@@ -33,6 +33,10 @@
             '';
           bento-cell = script "bento-cell" "${pkgs.bash}/bin/bash" ./bento-cell.sh;
           bento-dockerd = script "bento-dockerd" "${pkgs.python3}/bin/python3" ./bento-dockerd.py;
+          # its own python (bento.yaml is YAML): the box's python3 stays plain
+          bento-proxy =
+            script "bento-proxy" "${pkgs.python3.withPackages (ps: [ ps.pyyaml ])}/bin/python3"
+              ./bento-proxy.py;
         in
         {
           default = pkgs.buildEnv {
@@ -42,6 +46,7 @@
               bento-run
               bento-cell # cells: namespaces, NAT, the resolver
               bento-dockerd # a cell's docker socket, dockerd on first use
+              bento-proxy # the box's HTTP proxy to its cells
               bashInteractive # bento's scripts and `enter`
               coreutils
               findutils

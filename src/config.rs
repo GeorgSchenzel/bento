@@ -16,11 +16,13 @@ pub const DEFAULT_PREFIX: &str = "bento-";
 pub const DEFAULT_LOOPBACK: &str = "127.77.0.0/24";
 pub const DEFAULT_NIX_PORT: u16 = 17760;
 pub const DEFAULT_DISK_GIB: u64 = 64;
+pub const DEFAULT_PROXY_PORT: u16 = 7080;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Config {
     pub instance: InstanceConfig,
     pub disk_gib: u64,
+    pub proxy: ProxyConfig,
     /// Sorted by name (their vsock ports follow that order).
     pub channels: Vec<Channel>,
     /// In config order: earlier tools come first on PATH.
@@ -38,6 +40,13 @@ pub struct InstanceConfig {
     pub prefix: String,
     pub loopback: Loopback,
     pub nix_port: u16,
+}
+
+/// The box's HTTP proxy to its cells (CELLS.md, Proxy): one port, published
+/// at boot on the box's loopback address.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProxyConfig {
+    pub port: u16,
 }
 
 /// An IPv4 range inside 127.0.0.0/8, one address per box.
@@ -70,6 +79,9 @@ impl Default for Config {
                 nix_port: DEFAULT_NIX_PORT,
             },
             disk_gib: DEFAULT_DISK_GIB,
+            proxy: ProxyConfig {
+                port: DEFAULT_PROXY_PORT,
+            },
             channels: vec![],
             tools: vec![],
             files: vec![],
@@ -164,6 +176,7 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
                         anyhow!("disk_gib: expected a whole number of GiB, 1 to 16384")
                     })?;
             }
+            "proxy" => config.proxy = parse_proxy(value)?,
             "channels" => config.channels = parse_channels(value, home)?,
             "tools" => config.tools = parse_tools(value)?,
             "files" => config.files = parse_entries("files", value, home)?,
@@ -256,6 +269,23 @@ fn parse_instance(v: Value) -> Result<InstanceConfig> {
         }
     }
     Ok(inst)
+}
+
+fn parse_proxy(v: Value) -> Result<ProxyConfig> {
+    let mut proxy = Config::default().proxy;
+    for (key, value) in mapping("proxy", v)? {
+        match key_str(&key)?.as_str() {
+            "port" => {
+                proxy.port = value
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n >= 1024)
+                    .ok_or_else(|| anyhow!("proxy.port: expected a port, 1024 to 65535"))?
+            }
+            other => bail!("unknown key `proxy.{other}`"),
+        }
+    }
+    Ok(proxy)
 }
 
 /// `~` and `~/…` are the host's HOME; anything else must be absolute. `..`
@@ -520,6 +550,7 @@ instance:
   loopback: 127.77.0.0/24
   nix_port: 17760
 disk_gib: 64
+proxy: {port: 7081}
 channels:
   wok:  {socket: ~/.local/share/wok/wok.sock}
   stew: {socket: /run/user/1000/stew.sock}
@@ -546,6 +577,8 @@ git:
         let c = ok(FULL);
         assert_eq!(c.instance.prefix, "bento-");
         assert_eq!(c.instance.nix_port, 17760);
+        assert_eq!(c.proxy.port, 7081);
+        assert_eq!(ok("").proxy.port, DEFAULT_PROXY_PORT);
         // sorted by name, ~ expanded
         assert_eq!(c.channels[0].name, "stew");
         assert_eq!(
@@ -604,6 +637,9 @@ git:
             ("instance: {loopback: 127.77.0.0/31}", "8 to 30"),
             ("instance: {prefix: Bad}", "prefix"),
             ("disk_gib: 0", "disk_gib"),
+            ("proxy: {port: 80}", "proxy.port"),
+            ("proxy: {port: x}", "proxy.port"),
+            ("proxy: {bind: 0.0.0.0}", "proxy.bind"),
             ("disk_gib: -1", "disk_gib"),
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),

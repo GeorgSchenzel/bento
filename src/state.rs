@@ -38,7 +38,6 @@ pub struct BoxState {
     pub phase: Phase,
     /// What the last boot applied; None before the first.
     pub boot: Option<Boot>,
-    pub ports: Ports,
     /// The box's cells as last seen, so `cell ls` never boots it (their
     /// records are on the data disk).
     #[serde(default)]
@@ -53,16 +52,9 @@ pub struct Boot {
     pub env: Vec<(String, String)>,
     /// Read at each exec.
     pub env_files: Vec<(String, PathBuf)>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Ports {
-    /// The union of the workspace's `bento.yaml` ports, as last read.
-    pub declared: BTreeSet<u16>,
-    /// Published at the last boot.
-    pub published: BTreeSet<u16>,
-    /// Declared at the last boot, but the host port couldn't be bound.
-    pub busy: BTreeSet<u16>,
+    /// The proxy's port, published on the box's address (0: before the proxy).
+    #[serde(default)]
+    pub proxy_port: u16,
 }
 
 impl BoxState {
@@ -229,7 +221,6 @@ pub mod tests {
             env: vec![("A".into(), "b".into())],
             phase: Phase::Ready,
             boot: None,
-            ports: Ports::default(),
             cells: BTreeSet::from(["c1".to_string()]),
         }
     }
@@ -244,7 +235,8 @@ pub mod tests {
         save(i, &record("b", Ipv4Addr::new(127, 77, 0, 3))).unwrap();
         std::fs::create_dir_all(i.boxes_dir().join("Not_A_Box")).unwrap();
         assert_eq!(load(i, "a").unwrap(), Some(a));
-        // a record from before cells reads as having none
+        // a record from before cells (with the old per-box ports) reads as
+        // having none
         let old = r#"{"name":"o","msb_name":"t-o","ip":"127.77.0.9","env":[],"phase":"ready","boot":null,"ports":{"declared":[],"published":[],"busy":[]}}"#;
         std::fs::create_dir_all(i.box_dir("o")).unwrap();
         std::fs::write(record_path(i, "o"), old).unwrap();
