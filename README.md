@@ -147,7 +147,8 @@ this config alone. Every exec gets each claude account's token as
 opencode key as `OPENCODE_KEY_<ID>`, read from their files on the host at that
 exec.
 
-Unknown keys fail commands that may boot (125) and are warnings elsewhere.
+Unknown keys fail commands that may boot (125); the others read the config
+only when they need it, and then warn.
 
 ## Development
 

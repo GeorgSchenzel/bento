@@ -264,7 +264,6 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
             box_out(instance, &st, json).await
         }
         Command::Stop { name } => {
-            let _ = boxes::config_lenient(instance);
             boxes::stop(instance, &name).await?;
             Ok(0)
         }
@@ -508,11 +507,9 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
             force,
         } => cells::rm(instance, &box_name, &cell, force).await?,
         CellAction::Stop { box_name, cell } => {
-            let _ = boxes::config_lenient(instance);
             cells::stop(instance, &box_name, &cell).await?
         }
         CellAction::Ls { box_name, json } => {
-            let _ = boxes::config_lenient(instance);
             let cells = cells::ls(instance, &box_name).await?;
             if json {
                 print_json(&cells)?;
@@ -527,7 +524,6 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
             cell,
             json,
         } => {
-            let _ = boxes::config_lenient(instance);
             let ports = cells::ports(instance, &box_name, &cell).await?;
             if json {
                 print_json(&ports)?;
