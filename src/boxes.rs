@@ -103,16 +103,8 @@ pub async fn state_of(instance: &Instance, st: &BoxState) -> Result<&'static str
 pub struct Record {
     pub name: String,
     pub state: &'static str,
-    pub config_changed: bool,
     /// The host's DNS servers changed since the box booted (see dns_stale).
     pub dns_stale: bool,
-}
-
-pub fn config_changed(st: &BoxState, config: Option<&Config>) -> bool {
-    match (config, &st.boot) {
-        (Some(c), Some(b)) => c.boot_hash() != b.config_hash,
-        _ => false,
-    }
 }
 
 /// msb hands a box the host's DNS servers once, when it boots: after a
@@ -127,23 +119,18 @@ pub fn dns_stale(st: &BoxState) -> bool {
     }
 }
 
-pub async fn record(instance: &Instance, st: &BoxState, config: Option<&Config>) -> Result<Record> {
+pub async fn record(instance: &Instance, st: &BoxState) -> Result<Record> {
     let state = state_of(instance, st).await?;
     Ok(Record {
         name: st.name.clone(),
         state,
-        config_changed: config_changed(st, config),
         dns_stale: state == "running" && dns_stale(st),
     })
 }
 
 // ------------------------------------------------------------------ create
 
-pub async fn create(
-    instance: &Instance,
-    name: &str,
-    env: Vec<(String, String)>,
-) -> Result<BoxState> {
+pub async fn create(instance: &Instance, name: &str, env: Vec<(String, String)>) -> Result<()> {
     names::check_box(name)?;
     check_host()?;
     let config = config_strict(instance)?;
@@ -187,7 +174,7 @@ pub async fn create(
     st.phase = Phase::Ready;
     state::save(instance, &st)?;
     drop(lock);
-    Ok(st)
+    Ok(())
 }
 
 /// msb's own check that this host can run VMs (KVM and the like).
@@ -208,9 +195,9 @@ fn check_host() -> Result<()> {
 
 // ------------------------------------------------------------------- start
 
-/// `start`: boots a stopped box; on a running one warns when its config
-/// changed since its boot, and does nothing.
-pub async fn start(instance: &Instance, name: &str) -> Result<BoxState> {
+/// `start`: boots a stopped box; on a running one warns when its DNS is
+/// stale, and does nothing.
+pub async fn start(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     load_box(instance, name)?;
     let config = config_strict(instance)?;
@@ -222,18 +209,18 @@ pub async fn start(instance: &Instance, name: &str) -> Result<BoxState> {
             if !initialized(&sb).await {
                 init(instance, &config, &mut st, &sb).await?;
             }
-            warn_config(&st, Some(&config));
+            warn_dns(&st);
         }
         None => {
             // a detached sandbox: dropping it leaves it running
             let _ = boot(instance, &config, &mut st).await?;
         }
     }
-    Ok(st)
+    Ok(())
 }
 
 /// `restart`: stop, then start; a stopped box just starts.
-pub async fn restart(instance: &Instance, name: &str) -> Result<BoxState> {
+pub async fn restart(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     load_box(instance, name)?;
     let config = config_strict(instance)?;
@@ -244,7 +231,7 @@ pub async fn restart(instance: &Instance, name: &str) -> Result<BoxState> {
         halt(&st, Some(&sb)).await?;
     }
     let _ = boot(instance, &config, &mut st).await?;
-    Ok(st)
+    Ok(())
 }
 
 fn check_ready(st: &BoxState) -> Result<()> {
@@ -594,7 +581,6 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     .await?
     .check("booting the box")?;
     st.boot = Some(Boot {
-        config_hash: config.boot_hash(),
         env: guest::merge_env(&[&own, &config.env]),
         env_files: config.env_files.clone(),
         proxy_port: config.proxy.port,
@@ -630,13 +616,7 @@ async fn copy_in(
     Ok(())
 }
 
-fn warn_config(st: &BoxState, config: Option<&Config>) {
-    if config_changed(st, config) {
-        eprintln!(
-            "bento: warning: box '{}': the global config changed since its boot; it applies at the next boot (`bento restart {}`)",
-            st.name, st.name
-        );
-    }
+fn warn_dns(st: &BoxState) {
     if dns_stale(st) {
         eprintln!(
             "bento: warning: box '{}': the host's DNS servers changed since its boot; names may not resolve in it until `bento restart {}`",
@@ -788,15 +768,13 @@ pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
 // --------------------------------------------------------------------- ls
 
 pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
-    let config = config_lenient(instance);
     let mut out = vec![];
     for name in state::names(instance)? {
         match state::load(instance, &name) {
-            Ok(Some(st)) => out.push(record(instance, &st, config.as_ref()).await?),
+            Ok(Some(st)) => out.push(record(instance, &st).await?),
             Ok(None) => out.push(Record {
                 name,
                 state: "unknown",
-                config_changed: false,
                 dns_stale: false,
             }),
             Err(e) => {
@@ -804,7 +782,6 @@ pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
                 out.push(Record {
                     name,
                     state: "unknown",
-                    config_changed: false,
                     dns_stale: false,
                 });
             }

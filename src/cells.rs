@@ -40,32 +40,20 @@ async fn tool(sb: &Sandbox, box_name: &str, args: &[&str]) -> Result<exec::Outpu
     }
 }
 
-#[derive(Serialize)]
-pub struct Created {
-    pub name: String,
-    #[serde(rename = "box")]
-    pub box_name: String,
-    pub dir: String,
-}
-
 /// `cell create`: boots the box if it is stopped.
 pub async fn create(
     instance: &Instance,
     box_name: &str,
     cell: &str,
     env: &[(String, String)],
-) -> Result<Created> {
+) -> Result<()> {
     names::check_cell(cell)?;
     let (sb, _st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
     let kv: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args = vec!["create", cell];
     args.extend(kv.iter().map(String::as_str));
     tool(&sb, box_name, &args).await?;
-    Ok(Created {
-        name: cell.to_string(),
-        box_name: box_name.to_string(),
-        dir: guest::cell_dir(cell),
-    })
+    Ok(())
 }
 
 /// `cell rm`: boots the box if it is stopped (the cell's data is on its

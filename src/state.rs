@@ -43,7 +43,6 @@ pub struct BoxState {
 /// The global config's part a boot fixes until the next one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Boot {
-    pub config_hash: String,
     /// bento's own env and the global `env`, in order.
     pub env: Vec<(String, String)>,
     /// Read at each exec.

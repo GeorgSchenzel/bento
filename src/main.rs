@@ -42,21 +42,11 @@ enum Command {
         /// Per-box env, for the box's life
         #[arg(short = 'e', value_name = "K=V")]
         env: Vec<String>,
-        #[arg(long)]
-        json: bool,
     },
-    /// Boot a stopped box (a running one: warn about what waits for its next boot)
-    Start {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
+    /// Boot a stopped box (a running one: warn when its DNS is stale)
+    Start { name: String },
     /// Stop, then start: applies a changed config
-    Restart {
-        name: String,
-        #[arg(long)]
-        json: bool,
-    },
+    Restart { name: String },
     /// Stop a box (its processes get SIGHUP, then SIGKILL after 5 s)
     Stop { name: String },
     /// Remove a box, its data disk and its state
@@ -127,8 +117,6 @@ enum CellAction {
         /// The cell's env, for its life
         #[arg(short = 'e', value_name = "K=V")]
         env: Vec<String>,
-        #[arg(long)]
-        json: bool,
     },
     /// Stop a cell and remove it: its namespace, docker data and dir
     Rm {
@@ -224,21 +212,21 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
 
 async fn run(instance: &Instance, command: Command) -> Result<u8> {
     match command {
-        Command::Create { name, env, json } => {
+        Command::Create { name, env } => {
             let env = env
                 .iter()
                 .map(|e| names::parse_env_arg(e))
                 .collect::<Result<Vec<_>>>()?;
-            let st = boxes::create(instance, &name, env).await?;
-            box_out(instance, &st, json).await
+            boxes::create(instance, &name, env).await?;
+            Ok(0)
         }
-        Command::Start { name, json } => {
-            let st = boxes::start(instance, &name).await?;
-            box_out(instance, &st, json).await
+        Command::Start { name } => {
+            boxes::start(instance, &name).await?;
+            Ok(0)
         }
-        Command::Restart { name, json } => {
-            let st = boxes::restart(instance, &name).await?;
-            box_out(instance, &st, json).await
+        Command::Restart { name } => {
+            boxes::restart(instance, &name).await?;
+            Ok(0)
         }
         Command::Stop { name } => {
             boxes::stop(instance, &name).await?;
@@ -298,27 +286,15 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
                 println!("no boxes");
             } else {
                 let w = boxes.iter().map(|b| b.name.len()).max().unwrap_or(4).max(4);
-                println!("{:w$}  {:8}  CONFIG", "NAME", "STATE");
+                println!("{:w$}  STATE", "NAME");
                 for b in boxes {
-                    let changed = if b.config_changed { "changed" } else { "" };
                     let dns = if b.dns_stale { "  (dns stale)" } else { "" };
-                    println!("{:w$}  {:8}  {changed}{dns}", b.name, b.state);
+                    println!("{:w$}  {}{dns}", b.name, b.state);
                 }
             }
             Ok(0)
         }
     }
-}
-
-async fn box_out(instance: &Instance, st: &state::BoxState, json: bool) -> Result<u8> {
-    let config = config::load(instance).ok();
-    let rec = boxes::record(instance, st, config.as_ref()).await?;
-    if json {
-        print_json(&rec)?;
-    } else {
-        eprintln!("bento: box '{}': {}", rec.name, rec.state);
-    }
-    Ok(0)
 }
 
 fn need_tty(what: &str) -> Result<()> {
@@ -445,18 +421,16 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
             box_name,
             cell,
             env,
-            json,
         } => {
             let env = env
                 .iter()
                 .map(|e| names::parse_env_arg(e))
                 .collect::<Result<Vec<_>>>()?;
-            let created = cells::create(instance, &box_name, &cell, &env).await?;
-            if json {
-                print_json(&created)?;
-            } else {
-                eprintln!("bento: cell '{cell}' in box '{box_name}': {}", created.dir);
-            }
+            cells::create(instance, &box_name, &cell, &env).await?;
+            eprintln!(
+                "bento: cell '{cell}' in box '{box_name}': {}",
+                guest::cell_dir(&cell)
+            );
         }
         CellAction::Rm {
             box_name,
@@ -549,9 +523,9 @@ mod tests {
             _ => panic!(),
         }
         assert!(p(&["exec", "b"]).is_err());
-        assert!(p(&["create", "b", "-e", "A=1", "-e", "B=2", "--json"]).is_ok());
+        assert!(p(&["create", "b", "-e", "A=1", "-e", "B=2"]).is_ok());
         assert!(p(&["rm", "b", "--force"]).is_ok());
-        assert!(p(&["restart", "b", "--json"]).is_ok());
+        assert!(p(&["restart", "b"]).is_ok());
         assert!(p(&["gc", "b"]).is_ok());
         match p(&["exec", "b", "--cell", "c", "-w", "sub", "--", "pwd"])
             .unwrap()
@@ -573,7 +547,7 @@ mod tests {
             }
             _ => panic!(),
         }
-        match p(&["cell", "create", "b", "c", "-e", "A=1", "--json"])
+        match p(&["cell", "create", "b", "c", "-e", "A=1"])
             .unwrap()
             .command
         {
@@ -583,12 +557,10 @@ mod tests {
                         box_name,
                         cell,
                         env,
-                        json,
                     },
             } => {
                 assert_eq!((box_name.as_str(), cell.as_str()), ("b", "c"));
                 assert_eq!(env, ["A=1"]);
-                assert!(json);
             }
             _ => panic!(),
         }
@@ -614,7 +586,6 @@ mod tests {
             env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
             phase: state::Phase::Ready,
             boot: Some(state::Boot {
-                config_hash: "h".into(),
                 env: vec![
                     ("PATH".into(), "/p".into()),
                     ("A".into(), "global".into()),
@@ -655,7 +626,6 @@ mod tests {
             env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
             phase: state::Phase::Ready,
             boot: Some(state::Boot {
-                config_hash: "h".into(),
                 env: vec![("PATH".into(), "/p".into())],
                 env_files: vec![],
                 proxy_port: 7080,

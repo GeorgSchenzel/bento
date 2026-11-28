@@ -18,21 +18,21 @@ Linux (x86_64, aarch64) with KVM. macOS is for later.
 ## Commands
 
 ```
-bento create <name> [-e K=V]… [--json]   make a box and boot it once
-bento start <name> [--json]              boot a stopped box
-bento restart <name> [--json]            stop + start: applies a changed config
+bento create <name> [-e K=V]…            make a box and boot it once
+bento start <name>                       boot a stopped box
+bento restart <name>                     stop + start: applies a changed config
 bento stop <name>                        each cell stops (its dockerd stops its containers), then
                                          processes get SIGHUP, then SIGKILL after 5 s
 bento rm <name> [--force]                the box, its data disk and its state
 bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
 bento enter <name> [--cell <cell>] [--no-start] [-w dir]   bash in the box or the cell
-bento cell create <name> <cell> [-e K=V]… [--json]   boots the box if it is stopped
+bento cell create <name> <cell> [-e K=V]…   boots the box if it is stopped
 bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir; without
                                          --force refused while processes or containers run in it
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
 bento cell ls <name> [--json]            never boots the box (a stopped one lists none)
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
-bento ls [--json]                        a box's state, a changed config, stale DNS
+bento ls [--json]                        a box's state, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 ```
 
@@ -144,6 +144,9 @@ this config alone. Every exec gets each claude account's token as
 `CLAUDE_ACCOUNT_<NAME>_TOKEN` (the default one as `CLAUDE_CODE_OAUTH_TOKEN`) and each
 opencode key as `OPENCODE_KEY_<ID>`, read from their files on the host at that
 exec.
+
+A running box keeps what its boot applied: `bento restart` applies a changed
+config (bento doesn't track whether it changed).
 
 Unknown keys fail commands that may boot (125); the others read the config
 only when they need it, and then warn.

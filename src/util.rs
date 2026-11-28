@@ -19,10 +19,9 @@ pub fn fingerprint(parts: &[&str]) -> String {
 }
 
 /// The host's primary DNS servers: what msb forwards a box's DNS to. msb
-/// reads them (macOS dynamic store, /etc/resolv.conf on Linux) once, when the
-/// box boots, so after a network change a running box keeps asking the old
-/// network's servers and name lookups fail. None when they can't be read.
-#[cfg(target_os = "linux")]
+/// reads them (/etc/resolv.conf) once, when the box boots, so after a
+/// network change a running box keeps asking the old network's servers and
+/// name lookups fail. None when they can't be read.
 pub fn host_dns() -> Option<String> {
     let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
     let servers: Vec<&str> = text
@@ -31,36 +30,6 @@ pub fn host_dns() -> Option<String> {
             let mut words = l.split_whitespace();
             (words.next()? == "nameserver").then(|| words.next())?
         })
-        .collect();
-    (!servers.is_empty()).then(|| servers.join(" "))
-}
-
-/// See the Linux `host_dns`.
-#[cfg(target_os = "macos")]
-pub fn host_dns() -> Option<String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("scutil")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child
-        .stdin
-        .take()?
-        .write_all(b"show State:/Network/Global/DNS\n")
-        .ok()?;
-    let out = child.wait_with_output().ok()?;
-    // ServerAddresses : <array> {
-    //   0 : 10.10.10.1
-    // }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let servers: Vec<&str> = text
-        .lines()
-        .skip_while(|l| !l.contains("ServerAddresses"))
-        .skip(1)
-        .take_while(|l| l.trim() != "}")
-        .filter_map(|l| l.split_once(" : ").map(|(_, addr)| addr.trim()))
         .collect();
     (!servers.is_empty()).then(|| servers.join(" "))
 }

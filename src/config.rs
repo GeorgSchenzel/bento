@@ -5,19 +5,17 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use serde::Serialize;
 use serde_yaml::Value;
 
 use crate::instance::Instance;
 use crate::names;
-use crate::util;
 
 pub const DEFAULT_PREFIX: &str = "bento-";
 pub const DEFAULT_LOOPBACK: &str = "127.77.0.0/24";
 pub const DEFAULT_DISK_GIB: u64 = 64;
 pub const DEFAULT_PROXY_PORT: u16 = 7080;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub instance: InstanceConfig,
     pub disk_gib: u64,
@@ -34,7 +32,7 @@ pub struct Config {
     pub git: Vec<(String, PathBuf)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstanceConfig {
     pub prefix: String,
     pub loopback: Loopback,
@@ -42,19 +40,19 @@ pub struct InstanceConfig {
 
 /// The box's HTTP proxy to its cells (CELLS.md, Proxy): one port, published
 /// at boot on the box's loopback address.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProxyConfig {
     pub port: u16,
 }
 
 /// An IPv4 range inside 127.0.0.0/8, one address per box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loopback {
     pub network: Ipv4Addr,
     pub len: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Channel {
     pub name: String,
     pub socket: PathBuf,
@@ -62,7 +60,7 @@ pub struct Channel {
 
 /// A `files` or `copy` entry: a guest path (absolute, `~` expanded to the
 /// host's HOME) and a host path.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub guest: String,
     pub host: PathBuf,
@@ -200,14 +198,6 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
 }
 
 impl Config {
-    /// What a box's boot applies: a change shows as `config_changed` until
-    /// its next boot. `disk_gib` only applies to new boxes.
-    pub fn boot_hash(&self) -> String {
-        let mut c = self.clone();
-        c.disk_gib = 0;
-        util::fingerprint(&[&serde_json::to_string(&c).expect("config serializes")])
-    }
-
     /// The vsock port of each channel, in name order.
     pub fn channel_ports(&self) -> Vec<(&Channel, u32)> {
         self.channels
@@ -704,19 +694,6 @@ git:
         assert_eq!(hosts[0], Ipv4Addr::new(127, 77, 0, 1));
         assert_eq!(hosts[253], Ipv4Addr::new(127, 77, 0, 254));
         assert_eq!(Loopback::parse("127.78.0.0/30").unwrap().hosts().count(), 2);
-    }
-
-    #[test]
-    fn boot_hash_ignores_disk_size_only() {
-        let a = ok(FULL);
-        let mut b = a.clone();
-        b.disk_gib = 1;
-        assert_eq!(a.boot_hash(), b.boot_hash());
-        b.env.push(("X".into(), "1".into()));
-        assert_ne!(a.boot_hash(), b.boot_hash());
-        let mut c = a.clone();
-        c.tools[0].1 = "github:o/r/new#claude-code".into();
-        assert_ne!(a.boot_hash(), c.boot_hash());
     }
 
     #[test]

@@ -61,7 +61,6 @@ B=$OUT/bin/bento
 bento() { "$B" "$@"; }
 bx() { "$B" exec "$@" </dev/null; } # exec without stdin
 out_of() { "$B" exec "$@" </dev/null 2>/dev/null; }
-json_get() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))" "$1"; }
 
 # --- the live instance, before -------------------------------------------
 live_snapshot() {
@@ -313,13 +312,9 @@ check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = cop
 check "copy if_missing: the box's version stays" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-edited
 
 write_config "  E2E_ENV2: x"
-ls_of() { "$B" ls --json | json_get "[(b['state'], b['config_changed']) for b in d['boxes'] if b['name']=='$1']"; }
-check "a changed config shows as config_changed" test "$(ls_of p0-a)" = "[('running', True)]"
-check "start on a running box warns about the config" sh -c "'$B' start p0-a 2>&1 | grep -q 'config changed'"
 expect_code "restart applies a changed env" 0 bento restart p0-a
 check "... without a recreate: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
 check "... the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
-check "config_changed is false again" test "$(ls_of p0-a)" = "[('running', False)]"
 KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
 write_config "  E2E_ENV2: x" "  - {guest: /etc/e2e-ro-2, host: $H/ro/file}"
 expect_code "a changed spec (a new files entry) recreates" 0 bento restart p0-a
@@ -359,8 +354,7 @@ PIDS+=($!)
 section "cells"
 cx() { "$B" exec "$1" --cell "$2" "${@:3}" </dev/null; } # exec in a cell, without stdin
 cell_out() { cx "$@" 2>/dev/null; }
-expect_code "cell create one" 0 bento cell create p0-a one -e CELLVAR=c1 --json
-check "... --json: name, box, dir" grep -q '{"name":"one","box":"p0-a","dir":"/workspace/one"}' "$H/last.out"
+expect_code "cell create one" 0 bento cell create p0-a one -e CELLVAR=c1
 expect_code "cell create two" 0 bento cell create p0-a two
 expect_code "cell create of an existing cell is 123" 123 bento cell create p0-a one
 expect_code "cell create in a missing box is 121" 121 bento cell create p0-none one
