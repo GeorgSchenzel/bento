@@ -23,9 +23,6 @@ use clap::{Parser, Subcommand};
 
 use instance::Instance;
 
-/// The interface version (contracts.md).
-pub const CONTRACT: u32 = 2;
-
 #[derive(Debug, Parser)]
 #[command(
     name = "bento",

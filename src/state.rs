@@ -179,7 +179,6 @@ pub fn remove_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     /// A scratch instance under the system temp dir; removed on drop.
     pub struct Scratch(pub Instance);
@@ -238,7 +237,6 @@ pub mod tests {
         let used = used_ips(i).unwrap();
         let range = Loopback::parse("127.77.0.0/24").unwrap();
         assert_eq!(pick_ip(&range, &used), Some(Ipv4Addr::new(127, 77, 0, 2)));
-        let _ = OsStr::new("");
     }
 
     #[test]
