@@ -11,6 +11,15 @@ and hands it the listening socket (systemd's LISTEN_FDS protocol, `-H
 fd://`), so dockerd accepts that connection and every later one itself. When
 that dockerd exits (`bento-cell stop`), the next connection starts another.
 An idle cell costs no dockerd.
+
+bento-cell starts it with SIGHUP ignored, and main() installs its handler
+before anything else: a SIGHUP sent at once can't kill it during startup
+(its first scan finds every cell anyway). A failed fork or accept is logged,
+never fatal. When it is started again after one died, the dockerds the dead
+one started still run and serve their cells' sockets (the socket files stay,
+bound to the listening sockets those dockerds hold): it leaves such a cell's
+socket to its dockerd and listens on it again once that dockerd exits. It
+never stops them, so their containers keep running.
 """
 import os
 import select
@@ -76,6 +85,8 @@ def turn_away(srv):
             c.close()
     except BlockingIOError:
         pass
+    except OSError as e:
+        log(f"turning connections away: {e}")
     finally:
         srv.setblocking(True)
 
@@ -95,10 +106,29 @@ def listen(cell):
     return srv
 
 
+def running(pid):
+    """Whether pid runs (a zombie doesn't)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def orphan(cell):
+    """The pid of the cell's dockerd, if one a previous bento-dockerd started still runs."""
+    try:
+        with open(f"{RUN}/{cell}/docker.pid") as f:
+            pid = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return pid if running(pid) else None
+
+
 class Cell:
-    def __init__(self, srv):
-        self.srv = srv
-        self.pid = None  # its dockerd's, while one runs
+    def __init__(self, srv, pid=None):
+        self.srv = srv  # None while an orphaned dockerd serves the cell's socket
+        self.pid = pid  # its dockerd's, while one runs
         self.started = 0.0
         self.hold = 0.0  # no new dockerd before this
 
@@ -118,12 +148,30 @@ def rescan(cells):
     want = wanted()
     for name in list(cells):
         if name not in want or not os.path.exists(f"{RUN}/{name}/docker.sock"):
-            cells.pop(name).srv.close()
+            c = cells.pop(name)
+            if c.srv:
+                c.srv.close()
     for name in want - set(cells):
+        pid = orphan(name)
+        if pid and os.path.exists(f"{RUN}/{name}/docker.sock"):
+            log(f"{name}: its dockerd ({pid}) still runs; its socket stays its own")
+            cells[name] = Cell(None, pid)
+            continue
         try:
             cells[name] = Cell(listen(name))
         except OSError as e:
             log(f"{name}: {e}")
+
+
+def adopt(cells):
+    """Listen again on the sockets of cells whose orphaned dockerd exited."""
+    for name, c in cells.items():
+        if c.srv is None and not (c.pid and running(c.pid)):
+            c.pid = None
+            try:
+                c.srv = listen(name)
+            except OSError as e:
+                log(f"{name}: {e}")
 
 
 def reap(cells):
@@ -144,24 +192,30 @@ def reap(cells):
 
 
 def main():
+    changed = [True]
+    signal.signal(signal.SIGHUP, lambda *_: changed.__setitem__(0, True))
     os.makedirs(RUN, exist_ok=True)
     with open(f"{RUN}/dockerd.pid", "w") as f:
         f.write(f"{os.getpid()}\n")
-    changed = [True]
-    signal.signal(signal.SIGHUP, lambda *_: changed.__setitem__(0, True))
     cells = {}
     while True:
         if changed[0]:
             changed[0] = False
             rescan(cells)
         reap(cells)
+        adopt(cells)
         now = time.monotonic()
-        idle = {c.srv: name for name, c in cells.items() if c.pid is None and now >= c.hold}
+        idle = {c.srv: name for name, c in cells.items()
+                if c.srv is not None and c.pid is None and now >= c.hold}
         ready, _, _ = select.select(list(idle), [], [], 1)
         for srv in ready:
             c = cells[idle[srv]]
             c.started = time.monotonic()
-            c.pid = start_dockerd(idle[srv], srv)
+            try:
+                c.pid = start_dockerd(idle[srv], srv)
+            except OSError as e:
+                log(f"{idle[srv]}: starting dockerd: {e}")
+                c.hold = time.monotonic() + 1
 
 
 if __name__ == "__main__":

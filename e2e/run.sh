@@ -421,6 +421,16 @@ check "... only its container runs in it" sh -c "test \"\$('$B' exec p0-a --cell
 expect_code "cell rm without --force refuses while containers run" 125 bento cell rm p0-a one
 check "... naming them" grep -q "containers run in cell 'one'" "$H/last.err"
 expect_code "cell stop of a missing cell is 121" 121 bento cell stop p0-a nope
+# the activator dies: the next exec --cell starts another (which a SIGHUP at
+# once doesn't kill); the dockerds the dead one started keep their sockets
+ACT=$(out_of p0-a -- cat /var/run/cells/dockerd.pid)
+bx p0-a -- sh -c "kill -9 $ACT" >/dev/null 2>&1
+expect_code "after the activator died: docker in a cell" 0 cx p0-a two -- docker info
+check "... a new activator runs" bx p0-a -- sh -c "p=\$(cat /var/run/cells/dockerd.pid) && [ \"\$p\" != '$ACT' ] && kill -0 \$p"
+check "... the old dockerd and its container went on" test "$(cell_out p0-a two -- curl -sS -m 5 http://127.0.0.1:8080/)" = served-by-two
+expect_code "cell stop after the activator died" 0 bento cell stop p0-a one
+sleep 2 # the new activator listens again on one's socket once its old dockerd is gone (it looks each second)
+expect_code "... then docker in that cell starts a dockerd through the new activator" 0 cx p0-a one -- docker info
 # a restart: each cell's dockerd stops its containers properly first; both
 # cells come back, and their containers with a restart policy by themselves
 for c in one two; do

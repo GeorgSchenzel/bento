@@ -138,10 +138,15 @@ proxy() {
   die "the proxy doesn't listen on $1 (see $RUN/proxy.log)"
 }
 
-# bento-dockerd: listens on every cell's docker socket.
+# bento-dockerd: listens on every cell's docker socket. Started with SIGHUP
+# ignored until it has its handler (a HUP during its startup would kill it;
+# its first scan finds every cell anyway).
 activator() {
   alive "$RUN/dockerd.pid" && return 0
-  setsid bento-dockerd </dev/null >>"$RUN/dockerd.log" 2>&1 9>&- &
+  (
+    trap '' HUP
+    exec setsid bento-dockerd </dev/null >>"$RUN/dockerd.log" 2>&1 9>&-
+  ) &
   echo $! >"$RUN/dockerd.pid"
 }
 
