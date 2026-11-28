@@ -128,7 +128,10 @@ mod tests {
             let path = e.path().unwrap().to_string_lossy().into_owned();
             let mut data = String::new();
             e.read_to_string(&mut data).unwrap();
-            let link = e.link_name().unwrap().map(|l| l.to_string_lossy().into_owned());
+            let link = e
+                .link_name()
+                .unwrap()
+                .map(|l| l.to_string_lossy().into_owned());
             got.push((path, h.mode().unwrap() & 0o777, data, link));
         }
         let find = |p: &str| got.iter().find(|g| g.0.trim_end_matches('/') == p).unwrap();

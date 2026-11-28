@@ -557,9 +557,7 @@ git: {github.com: /t1, gitlab.com: /t2}
 
     #[test]
     fn helper_scripts_parse() {
-        for s in [
-            COPY_IN, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC,
-        ] {
+        for s in [COPY_IN, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC] {
             let out = std::process::Command::new("bash")
                 .args(["-n", "-c", s])
                 .output()

@@ -34,7 +34,6 @@ bento cell ls <name> [--json]            never boots the box (a stopped one list
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento ls [--json]                        a box's state, a changed config, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
-bento claude|opencode <name> [--cell <cell>] [args…]   exec [--cell <cell>] -i -t -- <agent> …
 ```
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
