@@ -119,12 +119,7 @@ mod tests {
         let i = Instance::resolve(os("/tmp/b1/"), os("/home/u")).unwrap();
         assert!(i.explicit);
         assert_eq!(i.config_path(), Path::new("/tmp/b1/config.yaml"));
-        for p in [
-            i.msb_home(),
-            i.boxes_dir(),
-            i.box_dir("x"),
-            i.locks_dir(),
-        ] {
+        for p in [i.msb_home(), i.boxes_dir(), i.box_dir("x"), i.locks_dir()] {
             assert!(p.starts_with("/tmp/b1"), "{}", p.display());
             assert!(!p.starts_with("/home/u"), "{}", p.display());
         }

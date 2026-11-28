@@ -21,18 +21,20 @@ Linux (x86_64, aarch64) with KVM. macOS is for later.
 bento create <name> [-e K=V]… [--json]   make a box and boot it once
 bento start <name> [--json]              boot a stopped box
 bento restart <name> [--json]            stop + start: applies a changed config
-bento stop <name>                        processes get SIGHUP, then SIGKILL after 5 s
+bento stop <name>                        each cell stops (its dockerd stops its containers), then
+                                         processes get SIGHUP, then SIGKILL after 5 s
 bento rm <name> [--force]                the box, its data disk and its state
 bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
 bento enter <name> [--cell <cell>] [--no-start] [-w dir]   bash in the box or the cell
 bento cell create <name> <cell> [-e K=V]… [--json]   boots the box if it is stopped
-bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir
+bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir; without
+                                         --force refused while processes or containers run in it
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
 bento cell ls <name> [--json]            never boots the box
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]                        a box's state, a changed config, stale DNS
-bento claude|opencode <name> [args…]     exec -i -t -- <agent> …
+bento claude|opencode <name> [--cell <cell>] [args…]   exec [--cell <cell>] -i -t -- <agent> …
 ```
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with

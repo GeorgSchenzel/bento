@@ -105,9 +105,12 @@ pub async fn rm(instance: &Instance, box_name: &str, cell: &str, force: bool) ->
 }
 
 /// `cell stop`: nothing runs in the cells of a stopped box, so there it does
-/// nothing (and never boots it).
+/// nothing (and never boots it). Holds the box's lock, as the other cell
+/// commands do.
 pub async fn stop(instance: &Instance, box_name: &str, cell: &str) -> Result<()> {
     names::check_cell(cell)?;
+    names::check_box(box_name)?;
+    let _lock = Lock::box_lock(instance, box_name)?;
     if let (_, Some(sb)) = boxes::if_running(instance, box_name).await? {
         tool(&sb, box_name, &["stop", cell]).await?;
     }

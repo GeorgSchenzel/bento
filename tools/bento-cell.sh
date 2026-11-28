@@ -3,12 +3,13 @@
 # namespaces, by the boot script (`boot`) and by bento's `cell` commands and
 # `exec --cell` (the rest).
 #
-#   bento-cell boot <proxy port>      at every boot: NAT, the resolver, the proxy, every cell with a record
+#   bento-cell boot <proxy port>      at every boot: NAT, the resolver, the proxy, every cell with a record,
+#                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
 #   bento-cell up <cell>              (re)make its namespace, veth and docker socket
 #   bento-cell env <cell>             make sure it's up, print its env (K=V\0…)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
-#   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes run in it
+#   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
 #   bento-cell ports <cell>           its declared ports (bento-proxy ports)
 #
@@ -263,6 +264,13 @@ case $cmd in
     for c in $(names); do
       "$0" up "$c" || echo "bento-cell: cell $c didn't come up" >&2
     done
+    # a connection to its socket starts a cell's dockerd: where docker was
+    # used, containers with a restart policy come back by themselves
+    for c in $(names); do
+      if [ -d "$CELLS/$c/docker" ]; then
+        socat -u /dev/null "UNIX-CONNECT:$RUN/$c/docker.sock" || echo "bento-cell: cell $c: its docker didn't start" >&2
+      fi
+    done
     ;;
   create)
     [ $# -ge 1 ] || die "usage: bento-cell create <cell> [K=V]…"
@@ -311,6 +319,10 @@ case $cmd in
     if [ "$force" != --force ]; then
       pids=$(user_pids "$c")
       [ -z "$pids" ] || die "processes run in cell '$c' ($(echo "$pids" | tr '\n' ' ')); stop it first, or --force" 5
+      if alive "$RUN/$c/docker.pid"; then
+        ids=$(docker -H "unix://$RUN/$c/docker.sock" ps -q)
+        [ -z "$ids" ] || die "containers run in cell '$c' ($(echo "$ids" | tr '\n' ' ')); stop it first, or --force" 5
+      fi
     fi
     remove "$c"
     ;;

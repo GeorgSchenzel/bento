@@ -11,7 +11,9 @@ the cell's `bento.yaml` files (read at each request), or `<alias>.<repo>`. It
 opens a socket in the cell's network namespace (setns on this thread only,
 then back), dials 127.0.0.1:<port> there, sends the request head on and
 relays bytes both ways, so websocket upgrades pass too. Routing is per
-connection. Unknown names get a plain-text 404, a port nobody listens on a
+connection. A client gets HEAD_TIMEOUT seconds for its request head; both
+sockets of a relay have TCP keepalive, so a peer that vanished (half-open)
+ends its relay and its threads. Unknown names get a plain-text 404, a port nobody listens on a
 502. bento publishes the port on the box's loopback address; the in-box
 resolver answers `*.stew` with an address of this namespace, so the same URL
 works from the host, every cell and every container.
@@ -41,6 +43,7 @@ NETNS = TEST_ROOT + "/var/run/netns"
 ROOT_REPO = "root"  # the repo name of a bento.yaml at the cell's root
 MAX_HEAD = 64 * 1024
 MAX_FILE = 64 * 1024
+HEAD_TIMEOUT = 30
 
 LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 ROOT_NS = None if TEST_ROOT else os.open("/proc/self/ns/net", os.O_RDONLY)
@@ -212,6 +215,14 @@ def dial(cell, port):
     return s
 
 
+def keepalive(s):
+    """Probe an idle connection after 60 s, every 10 s; drop it after 6 misses."""
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6)
+
+
 def pipe(src, dst):
     try:
         while True:
@@ -230,14 +241,20 @@ def pipe(src, dst):
 
 def handle(conn):
     with conn:
+        keepalive(conn)
+        conn.settimeout(HEAD_TIMEOUT)
         head = b""
-        while b"\r\n\r\n" not in head:
-            b = conn.recv(65536)
-            if not b:
-                return
-            head += b
-            if len(head) > MAX_HEAD:
-                return reply(conn, 431, "request head too large")
+        try:
+            while b"\r\n\r\n" not in head:
+                b = conn.recv(65536)
+                if not b:
+                    return
+                head += b
+                if len(head) > MAX_HEAD:
+                    return reply(conn, 431, "request head too large")
+        except OSError:  # the timeout too
+            return
+        conn.settimeout(None)
         host = ""
         for line in head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
             k, _, v = line.partition(b":")
@@ -253,6 +270,7 @@ def handle(conn):
         except OSError as e:
             return reply(conn, 502, f"{cell}: nothing answers on 127.0.0.1:{port} ({e.strerror or e})")
         with up:
+            keepalive(up)
             up.sendall(head)  # the head as received, and whatever came with it
             t = threading.Thread(target=pipe, args=(up, conn), daemon=True)
             t.start()

@@ -66,6 +66,9 @@ pub struct Channel {
 pub struct Entry {
     pub guest: String,
     pub host: PathBuf,
+    /// `copy` only: copied when the guest path is missing, never replaced (a
+    /// file the box's programs keep their state in).
+    pub if_missing: bool,
 }
 
 impl Default for Config {
@@ -385,11 +388,16 @@ fn parse_entries(what: &str, v: Value, home: &Path) -> Result<Vec<Entry>> {
     };
     let mut out = Vec::new();
     for (i, item) in list.into_iter().enumerate() {
-        let (mut guest, mut host) = (None, None);
+        let (mut guest, mut host, mut if_missing) = (None, None, false);
         for (k, v) in mapping(&format!("{what}[{i}]"), item)? {
             match key_str(&k)?.as_str() {
                 "guest" => guest = Some(scalar_str(&format!("{what}[{i}].guest"), &v)?),
                 "host" => host = Some(scalar_str(&format!("{what}[{i}].host"), &v)?),
+                "if_missing" if what == "copy" => {
+                    if_missing = v
+                        .as_bool()
+                        .ok_or_else(|| anyhow!("{what}[{i}].if_missing: expected true or false"))?
+                }
                 other => bail!("unknown key `{what}[{i}].{other}`"),
             }
         }
@@ -402,7 +410,11 @@ fn parse_entries(what: &str, v: Value, home: &Path) -> Result<Vec<Entry>> {
             .ok_or_else(|| anyhow!("{what}[{i}].guest: not UTF-8"))?
             .to_string();
         let host = expand(&format!("{what}[{i}].host"), &host, home)?;
-        out.push(Entry { guest, host });
+        out.push(Entry {
+            guest,
+            host,
+            if_missing,
+        });
     }
     Ok(out)
 }
@@ -550,7 +562,7 @@ files:
   - {guest: ~/.claude/skills, host: ~/.local/share/stew/skills}
   - {guest: ~/.config/nvim, host: ~/.config/nvim}
 copy:
-  - {guest: ~/.local/share/opencode/auth.json, host: ~/.local/share/opencode/auth.json}
+  - {guest: ~/.claude/.claude.json, host: /nix/store/x-claude.json, if_missing: true}
 env:
   STEW_HUB: unix:/run/bento/stew.sock
   N: 3
@@ -575,6 +587,7 @@ git:
         );
         assert_eq!(c.tools[0].0, "claude");
         assert_eq!(c.files[0].guest, "/home/u/.claude/skills");
+        assert!(c.copy[0].if_missing && !c.files[0].if_missing);
         assert_eq!(
             c.files[0].host,
             Path::new("/home/u/.local/share/stew/skills")
@@ -595,11 +608,7 @@ git:
         assert!(parse(None, &explicit()).is_err());
         assert!(parse(Some(""), &explicit()).is_err());
         assert!(parse(Some("disk_gib: 2"), &explicit()).is_err());
-        let c = parse(
-            Some("instance: {prefix: dev-}"),
-            &explicit(),
-        )
-        .unwrap();
+        let c = parse(Some("instance: {prefix: dev-}"), &explicit()).unwrap();
         assert_eq!(c.instance.prefix, "dev-");
         assert_eq!(
             c.instance.loopback,
@@ -649,6 +658,14 @@ git:
             ("files: [{guest: ../x, host: /x}]", "absolute"),
             ("files: [{guest: /a/../b, host: /x}]", ".."),
             ("files: [{guest: /a}]", "host"),
+            (
+                "files: [{guest: /a, host: /x, if_missing: true}]",
+                "files[0].if_missing",
+            ),
+            (
+                "copy: [{guest: /a, host: /x, if_missing: 1}]",
+                "true or false",
+            ),
             ("files: {guest: /a}", "list"),
             ("files: [{guest: /nix/x, host: /x}]", "bento's"),
             ("files: [{guest: /bento/data/home, host: /x}]", "bento's"),

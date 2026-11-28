@@ -277,7 +277,10 @@ pub const FLAKE_FILES: &[(&str, &str)] = &[
     ("flake.lock", include_str!("../tools/flake.lock")),
     ("bento-run.c", include_str!("../tools/bento-run.c")),
     ("bento-cell.sh", include_str!("../tools/bento-cell.sh")),
-    ("bento-dockerd.py", include_str!("../tools/bento-dockerd.py")),
+    (
+        "bento-dockerd.py",
+        include_str!("../tools/bento-dockerd.py"),
+    ),
     ("bento-proxy.py", include_str!("../tools/bento-proxy.py")),
 ];
 
@@ -375,6 +378,13 @@ else echo noparent; fi"#;
 /// Archive `$2` (a name in dir `$1`, or `.`) to stdout.
 pub const ARCHIVE: &str = r#"set -eu
 tar -c -C "$1" -f - -- "$2""#;
+
+/// Stops every cell at once (bento-cell stop: its processes get HUP, then its
+/// dockerd TERM, which stops its containers), before HANGUP_ALL.
+pub const STOP_CELLS: &str = r#"for c in $(/nix/var/nix/gcroots/bento/tools/bin/bento-cell ls); do
+  /nix/var/nix/gcroots/bento/tools/bin/bento-cell stop "$c" &
+done
+wait"#;
 
 /// Signals every process but PID 1 and itself: HUP, then KILL after 5 s.
 /// Run (by bash, it forks nothing while it looks) before a stop, so commands
@@ -492,6 +502,7 @@ git: {github.com: /t1, gitlab.com: /t2}
         c.files.push(Entry {
             guest: "/home/u/it's $(x)".into(),
             host: PathBuf::from("/h"),
+            if_missing: false,
         });
         let s = boot_script(&BootInput {
             config: &c,
@@ -563,7 +574,9 @@ git: {github.com: /t1, gitlab.com: /t2}
 
     #[test]
     fn helper_scripts_parse() {
-        for s in [COPY_IN, EXTRACT, STAT, ARCHIVE, HANGUP_ALL, BOOTSTRAP] {
+        for s in [
+            COPY_IN, EXTRACT, STAT, ARCHIVE, STOP_CELLS, HANGUP_ALL, BOOTSTRAP,
+        ] {
             let out = std::process::Command::new("bash")
                 .args(["-n", "-c", s])
                 .output()

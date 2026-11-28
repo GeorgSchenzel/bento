@@ -30,7 +30,8 @@ let
     permissions.defaultMode = "bypassPermissions";
     skipDangerousModePermissionPrompt = true;
   };
-  # claude's first-run onboarding, skipped (auth comes from the token)
+  # claude's first-run onboarding, skipped (auth comes from the token); the
+  # file is claude's own state after that, so it is copied only when missing
   claudeState = json.generate "bento-claude.json" { hasCompletedOnboarding = true; };
 
   # `zai-coding-plan` → `ZAI_CODING_PLAN`, for env names
@@ -224,6 +225,7 @@ in
             {
               guest = "~/.claude/.claude.json";
               host = "${claudeState}";
+              if_missing = true;
             }
           ];
           env = {

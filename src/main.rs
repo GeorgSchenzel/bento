@@ -121,15 +121,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// `exec <name> -i -t -- claude …`
+    /// `exec <name> [--cell <cell>] -i -t -- claude …`
     Claude {
         name: String,
+        /// In this cell
+        #[arg(long)]
+        cell: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// `exec <name> -i -t -- opencode …`
+    /// `exec <name> [--cell <cell>] -i -t -- opencode …`
     Opencode {
         name: String,
+        /// In this cell
+        #[arg(long)]
+        cell: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -305,8 +311,10 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
             };
             exec_cmd(instance, &name, opts, vec!["bash".into()]).await
         }
-        Command::Claude { name, args } => agent(instance, &name, "claude", args).await,
-        Command::Opencode { name, args } => agent(instance, &name, "opencode", args).await,
+        Command::Claude { name, cell, args } => agent(instance, &name, cell, "claude", args).await,
+        Command::Opencode { name, cell, args } => {
+            agent(instance, &name, cell, "opencode", args).await
+        }
         Command::Cell { action } => cell_cmd(instance, action).await,
         Command::Cp { src, dest } => {
             cp_cmd(instance, &src, &dest).await?;
@@ -378,7 +386,8 @@ fn exec_env(
 /// The env of a caller's command: bento's own and the global env as of the
 /// box's boot, its env_files read now, the box's `create -e`, the cell's
 /// (its `cell create -e`, DOCKER_HOST, BENTO_CELL), then `-e`. An env_files
-/// entry that `-e` overrides isn't read.
+/// entry that `-e` overrides isn't read; one that can't be read is a
+/// warning, and its variable stays unset.
 fn command_env(
     st: &state::BoxState,
     cell: &[(String, String)],
@@ -394,15 +403,16 @@ fn command_env(
         if extra.iter().any(|(k, _)| k == name) {
             continue;
         }
-        let mut v = std::fs::read_to_string(path).map_err(|e| {
-            fail::fail(
-                fail::OTHER,
-                format!(
-                    "env_files.{name}: {}: {e}; the command didn't run",
+        let mut v = match std::fs::read_to_string(path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "bento: warning: env_files.{name}: {}: {e}; {name} is not set",
                     path.display()
-                ),
-            )
-        })?;
+                );
+                continue;
+            }
+        };
         if v.ends_with('\n') {
             v.pop();
             if v.ends_with('\r') {
@@ -538,17 +548,28 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
     Ok(0)
 }
 
-async fn agent(instance: &Instance, name: &str, agent: &str, args: Vec<String>) -> Result<u8> {
-    let (opts, argv) = agent_exec(agent, args, std::io::stdin().is_terminal());
+async fn agent(
+    instance: &Instance,
+    name: &str,
+    cell: Option<String>,
+    agent: &str,
+    args: Vec<String>,
+) -> Result<u8> {
+    let (opts, argv) = agent_exec(agent, cell, args, std::io::stdin().is_terminal());
     exec_cmd(instance, name, opts, argv).await
 }
 
-/// `bento claude|opencode`: `exec -i [-t] -e CLAUDE_CODE_OAUTH_TOKEN -- <agent> …`.
-fn agent_exec(agent: &str, args: Vec<String>, tty: bool) -> (ExecArgs, Vec<String>) {
+/// `bento claude|opencode`: `exec [--cell <cell>] -i [-t] -e CLAUDE_CODE_OAUTH_TOKEN -- <agent> …`.
+fn agent_exec(
+    agent: &str,
+    cell: Option<String>,
+    args: Vec<String>,
+    tty: bool,
+) -> (ExecArgs, Vec<String>) {
     let mut argv = vec![agent.to_string()];
     argv.extend(args);
     let opts = ExecArgs {
-        cell: None,
+        cell,
         no_start: false,
         stdin: true,
         tty,
@@ -714,7 +735,20 @@ mod tests {
         assert!(p(&["restart", "b", "--json"]).is_ok());
         assert!(p(&["cp", "a:/x", "./y"]).is_ok());
         match p(&["claude", "b", "--resume", "-p", "x"]).unwrap().command {
-            Command::Claude { args, .. } => assert_eq!(args, ["--resume", "-p", "x"]),
+            Command::Claude { cell, args, .. } => {
+                assert_eq!(cell, None);
+                assert_eq!(args, ["--resume", "-p", "x"]);
+            }
+            _ => panic!(),
+        }
+        match p(&["opencode", "b", "--cell", "c", "run", "--cell", "x"])
+            .unwrap()
+            .command
+        {
+            Command::Opencode { cell, args, .. } => {
+                assert_eq!(cell.as_deref(), Some("c"));
+                assert_eq!(args, ["run", "--cell", "x"]);
+            }
             _ => panic!(),
         }
         match p(&["exec", "b", "--cell", "c", "-w", "sub", "--", "pwd"])
@@ -798,9 +832,10 @@ mod tests {
         let env = command_env(&st, &[], &[("TOK".into(), "caller".into())], false).unwrap();
         let tok: Vec<_> = env.iter().filter(|(n, _)| n == "TOK").collect();
         assert_eq!(tok, [&("TOK".to_string(), "caller".to_string())]);
+        // an unreadable file: a warning, the variable unset
         std::fs::remove_file(d.join("tok")).unwrap();
-        let err = command_env(&st, &[], &[], false).unwrap_err();
-        assert_eq!(fail::code_of(&err), fail::OTHER);
+        let env = command_env(&st, &[], &[], false).unwrap();
+        assert!(!env.iter().any(|(n, _)| n == "TOK"));
         // an overridden env_files file isn't read: its absence doesn't matter
         assert!(command_env(&st, &[], &[("TOK".into(), "caller".into())], false).is_ok());
         let _ = std::fs::remove_dir_all(&d);
@@ -881,8 +916,11 @@ mod tests {
 
     #[test]
     fn agent_shortcuts_pass_the_token_by_name() {
-        let (opts, argv) = agent_exec("claude", vec!["-p".into(), "hi".into()], false);
+        let (opts, argv) = agent_exec("claude", None, vec!["-p".into(), "hi".into()], false);
         assert_eq!(argv, ["claude", "-p", "hi"]);
+        assert_eq!(opts.cell, None);
+        let (opts, _) = agent_exec("claude", Some("c".into()), vec![], false);
+        assert_eq!(opts.cell.as_deref(), Some("c"));
         assert_eq!(opts.env, [AGENT_TOKEN_ENV]);
         assert!(opts.stdin && !opts.tty);
         // the value reaches only the env, never argv

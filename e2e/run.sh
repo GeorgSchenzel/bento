@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# bento's VM tests: plan.md phases 1 and 2, on the host, under a scratch
-# BENTO_HOME. Run with `just e2e`. Needs KVM, nix, network.
+# bento's VM tests, on the host, under a scratch BENTO_HOME. Run with
+# `just e2e`. Needs KVM, nix, network.
 #
 # It builds bento (`nix build .#bento`), writes a scratch instance config
 # (prefix p0-, loopback 127.78.0.0/24), creates the boxes p0-a and p0-b
@@ -18,8 +18,10 @@
 #   E2E_GITLAB_REPO=https://gitlab.com/<you>/<repo>  delete it), with those tokens
 #   E2E_AGENTS=1   also build claude and opencode as tools, set them up as the
 #     home-manager presets do and have each run a shell command unprompted:
-#     E2E_CLAUDE_TOKEN (default ~/.config/bento/secrets/claude) and
-#     E2E_OPENCODE_AUTH (default ~/.local/share/opencode/auth.json), paths
+#     E2E_CLAUDE_TOKEN (default ~/.config/bento/secrets/claude), a token file,
+#     E2E_OPENCODE_KEY (default ~/.config/bento/secrets/opencode-key), the API
+#     key file of provider E2E_OPENCODE_PROVIDER (default zai-coding-plan),
+#     and E2E_OPENCODE_MODEL (default: opencode's own choice)
 #   E2E_BENTO_HOME, E2E_LOOPBACK  override the scratch instance
 set -uo pipefail
 
@@ -108,6 +110,7 @@ REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes'
 mkdir -p "$H/ro" "$H/cpdir/sub"
 echo ro-content >"$H/ro/file"
 echo copy-1 >"$H/copy.txt"
+echo keep-1 >"$H/keep.txt"
 printf 'secret-1\n' >"$H/secret"
 echo A >"$H/cpdir/a"
 echo B >"$H/cpdir/sub/b"
@@ -124,21 +127,26 @@ TOOLS="  hello: github:NixOS/nixpkgs/$REV#hello"$'\n'
 A_FILES="" A_COPY="" A_ENV="" A_ENVF=""
 if [ "${E2E_AGENTS:-}" = 1 ]; then
   CLAUDE_TOKEN=${E2E_CLAUDE_TOKEN:-$HOME/.config/bento/secrets/claude}
-  OPENCODE_AUTH=${E2E_OPENCODE_AUTH:-$HOME/.local/share/opencode/auth.json}
+  OPENCODE_KEY=${E2E_OPENCODE_KEY:-$HOME/.config/bento/secrets/opencode-key}
+  OPENCODE_PROVIDER=${E2E_OPENCODE_PROVIDER:-zai-coding-plan}
+  # the provider's env name, as the preset makes it: `zai-coding-plan` → ZAI_CODING_PLAN
+  OPENCODE_KEY_VAR=OPENCODE_KEY_$(echo "$OPENCODE_PROVIDER" | tr 'a-z.-' 'A-Z__')
   TOOLS+="  claude: github:NixOS/nixpkgs/$REV#claude-code"$'\n'
   TOOLS+="  opencode: github:NixOS/nixpkgs/$REV#opencode"$'\n'
   echo '{"permissions":{"defaultMode":"bypassPermissions"},"skipDangerousModePermissionPrompt":true}' >"$H/claude-managed.json"
   echo '{"hasCompletedOnboarding":true}' >"$H/claude-state.json"
-  echo '{"$schema":"https://opencode.ai/config.json","permission":{"edit":"allow","bash":"allow","webfetch":"allow"}}' >"$H/opencode-box.json"
+  python3 -c 'import json, sys
+c = {"$schema": "https://opencode.ai/config.json", "permission": {"*": "allow"},
+     "provider": {sys.argv[1]: {"options": {"apiKey": "{env:%s}" % sys.argv[2]}}}}
+if sys.argv[3]: c["model"] = sys.argv[3]
+print(json.dumps(c))' "$OPENCODE_PROVIDER" "$OPENCODE_KEY_VAR" "${E2E_OPENCODE_MODEL:-}" >"$H/opencode-box.json"
   A_FILES+="  - {guest: /etc/claude-code/managed-settings.json, host: $H/claude-managed.json}"$'\n'
   A_FILES+="  - {guest: /etc/opencode-bento/opencode.json, host: $H/opencode-box.json}"$'\n'
-  [ -e "$HOME/.config/opencode/opencode.json" ] &&
-    A_FILES+="  - {guest: ~/.config/opencode/opencode.json, host: ~/.config/opencode/opencode.json}"$'\n'
-  A_COPY+="  - {guest: ~/.claude/.claude.json, host: $H/claude-state.json}"$'\n'
-  A_COPY+="  - {guest: ~/.local/share/opencode/auth.json, host: $OPENCODE_AUTH}"$'\n'
+  A_COPY+="  - {guest: ~/.claude/.claude.json, host: $H/claude-state.json, if_missing: true}"$'\n'
   A_ENV+="  CLAUDE_CONFIG_DIR: $HOME/.claude"$'\n'"  CLAUDE_CODE_SANDBOXED: \"1\""$'\n'
   A_ENV+="  OPENCODE_CONFIG: /etc/opencode-bento/opencode.json"$'\n'
-  A_ENVF+="  CLAUDE_CODE_OAUTH_TOKEN: $CLAUDE_TOKEN"$'\n'
+  A_ENVF+="  CLAUDE_CODE_OAUTH_TOKEN: $CLAUDE_TOKEN"$'\n'"  CLAUDE_ACCOUNT_E2E_TOKEN: $CLAUDE_TOKEN"$'\n'
+  A_ENVF+="  $OPENCODE_KEY_VAR: $OPENCODE_KEY"$'\n'
 fi
 write_config() {
   cat >"$BH/config.yaml" <<EOF
@@ -154,6 +162,7 @@ files:
 $A_FILES
 copy:
   - {guest: /etc/e2e-copy, host: $H/copy.txt}
+  - {guest: /etc/e2e-keep, host: $H/keep.txt, if_missing: true}
 $A_COPY
 env:
   E2E_ENV: one
@@ -209,7 +218,6 @@ ts = [threading.Thread(target=one, args=(i, res)) for i in range(n)]
 print(sum(res)); sys.exit(0 if all(res) else 1)
 EOF
 
-# --- phase 1 ---------------------------------------------------------------
 section "cli"
 check "--version names contract 2" sh -c "'$B' --version | grep -q '(contract 2)'"
 expect_code "a bad name is 120" 120 bento create Bad_Name
@@ -256,7 +264,9 @@ check "-e NAME unset in the caller: the global value stays" \
   test "$(unset E2E_ENV; out_of p0-a -e E2E_ENV -- printenv E2E_ENV)" = one
 check "HOME is the host's" test "$(out_of p0-a -- printenv HOME)" = "$HOME"
 mv "$H/secret" "$H/secret.away"
-expect_code "an unreadable env_files file is 125" 125 bx p0-a -- true
+expect_code "an unreadable env_files file: the command runs, the variable unset" 0 bx p0-a -- sh -c 'test -z "${E2E_SECRET+x}"'
+check "... with a warning" grep -q 'warning: env_files.E2E_SECRET: .*E2E_SECRET is not set' "$H/last.err"
+expect_code "... cp too" 0 bento cp p0-a:/etc/e2e-copy "$H/c-unreadable.txt"
 mv "$H/secret.away" "$H/secret"
 
 # the caller drops: SIGHUP reaches the command
@@ -273,8 +283,10 @@ check "files: a single file" test "$(out_of p0-a -- cat /etc/e2e-ro-file)" = ro-
 expect_code "files: a single file is not writable" 1 bx p0-a -- sh -c "echo x > /etc/e2e-ro-file || exit 1"
 expect_code "files: not writable" 1 bx p0-a -- sh -c "echo x > $HOME/.config/e2e-ro/file || exit 1"
 check "copy: copied in" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-1
+check "copy if_missing: copied in" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-1
 check "tools: on PATH" sh -c "'$B' exec p0-a -- hello </dev/null | grep -q 'Hello, world'"
 if [ "${E2E_AGENTS:-}" = 1 ]; then
+  check "the presets' account and key variables" bx p0-a -- sh -c "test -n \"\$CLAUDE_ACCOUNT_E2E_TOKEN\" && test -n \"\$$OPENCODE_KEY_VAR\""
   expect_code "claude runs" 0 bx p0-a -- claude --version
   expect_code "opencode runs" 0 bx p0-a -- opencode --version
   # unprompted: without the permission settings the shell command is denied
@@ -291,8 +303,9 @@ fi
 
 section "the data disk"
 bx p0-a -- sh -c 'echo w > /workspace/w; echo h > ~/h; mkdir -p ~/.local/state/herdr-core; echo id1 > ~/.local/state/herdr-core/core.json; echo r > /etc/rootfs-marker' >/dev/null 2>&1
-bx p0-a -- sh -c 'echo copy-edited > /etc/e2e-copy' >/dev/null 2>&1
+bx p0-a -- sh -c 'echo copy-edited > /etc/e2e-copy; echo keep-edited > /etc/e2e-keep' >/dev/null 2>&1
 echo copy-2 >"$H/copy.txt"
+echo keep-2 >"$H/keep.txt"
 expect_code "stop" 0 bento stop p0-a
 expect_code "stop of a stopped box is 0" 0 bento stop p0-a
 check "ls shows p0-a stopped" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
@@ -304,6 +317,7 @@ h
 id1"
 check "after stop/start: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
 check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-2
+check "copy if_missing: the box's version stays" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-edited
 
 KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
 write_config "  E2E_ENV2: x"
@@ -333,7 +347,6 @@ code=$?
 if [ $code = 129 ] || [ $code = 137 ]; then ok "stop ends a running exec with 128+n ($code)"; else bad "stop under an exec: exit $code"; fi
 bento start p0-a >/dev/null 2>&1
 
-# --- phase 2 ---------------------------------------------------------------
 section "channels"
 check "a channel: 16 MiB each way, 8 clients" sh -c "'$B' exec p0-a -i -- python3 - 8 <'$H/client.py' >/dev/null 2>&1"
 bento restart p0-a >/dev/null 2>&1
@@ -397,14 +410,25 @@ check "... one's processes are gone" sh -c "! '$B' exec p0-a -- pgrep -f '[s]lee
 check "... and its dockerd" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null 2>&1"
 check "... two's stay" sh -c "'$B' exec p0-a -- pgrep -f '[s]leep 1001' </dev/null >/dev/null && test \"\$('$B' exec p0-a --cell two -- curl -sS http://127.0.0.1:8080/ </dev/null)\" = served-by-two"
 check "... one works again at once (its docker too)" test "$(cell_out p0-a one -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
+cx p0-a one -- docker start web >/dev/null 2>&1
+check "... only its container runs in it" sh -c "test \"\$('$B' exec p0-a --cell one -- docker ps -q </dev/null | wc -l)\" = 1"
+expect_code "cell rm without --force refuses while containers run" 125 bento cell rm p0-a one
+check "... naming them" grep -q "containers run in cell 'one'" "$H/last.err"
 expect_code "cell stop of a missing cell is 121" 121 bento cell stop p0-a nope
-# a restart: both cells and their images come back
+# a restart: each cell's dockerd stops its containers properly first; both
+# cells come back, and their containers with a restart policy by themselves
+for c in one two; do
+  cx p0-a $c -- sh -c "docker rm -f term >/dev/null 2>&1; mkdir -p /bento/data/e2e-term-$c && rm -f /bento/data/e2e-term-$c/got &&
+    docker run -d --name term -v /bento/data/e2e-term-$c:/m alpine:3 sh -c 'trap \"echo term > /m/got; exit 0\" TERM; while :; do sleep 0.2; done'" >/dev/null 2>&1
+done
 expect_code "restart with cells" 0 bento restart p0-a
 check "after a restart: both cells" test "$("$B" cell ls p0-a)" = "one  up  /workspace/one
 two  up  /workspace/two"
 for c in one two; do
+  check "before the stop: $c's containers got SIGTERM from its dockerd" test "$(out_of p0-a -- cat /bento/data/e2e-term-$c/got)" = term
+  # nothing touched the cell's docker yet: its dockerd came up at boot
+  check "after a restart: $c's container with a restart policy" test "$(cell_out p0-a $c -- curl -sS -m 10 --retry 10 --retry-all-errors http://127.0.0.1:8080/)" = served-by-$c
   check "after a restart: $c's images" test "$(cell_out p0-a $c -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
-  check "after a restart: $c's container with a restart policy" test "$(cell_out p0-a $c -- curl -sS -m 10 --retry 5 --retry-connrefused http://127.0.0.1:8080/)" = served-by-$c
   check "after a restart: $c's DNS and HTTPS" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
 done
 expect_code "stop the box" 0 bento stop p0-a
@@ -416,8 +440,7 @@ bento start p0-a >/dev/null 2>&1
 expect_code "cell rm --force" 0 bento cell rm p0-a one --force
 check "... its dir, record, docker data and namespace are gone" sh -c "'$B' exec p0-a -- sh -c 'test ! -e /workspace/one && test ! -e /bento/data/cells/one && test ! -e /var/run/netns/one && test ! -e /var/run/cells/one' </dev/null"
 check "... cell ls shows two only" test "$("$B" cell ls p0-a)" = "two  up  /workspace/two"
-# (a box boot starts no dockerd: its containers come back once docker is used)
-check "... two still serves" test "$(cell_out p0-a two -- sh -c 'docker ps -q >/dev/null; curl -sS -m 10 --retry 5 --retry-connrefused http://127.0.0.1:8080/')" = served-by-two
+check "... two still serves" test "$(cell_out p0-a two -- curl -sS -m 10 --retry 10 --retry-all-errors http://127.0.0.1:8080/)" = served-by-two
 expect_code "cell rm of a missing cell is 121" 121 bento cell rm p0-a one
 expect_code "cell rm --force of a missing cell is 0" 0 bento cell rm p0-a one --force
 expect_code "a new cell gets a fresh dir" 0 bento cell create p0-a one
@@ -460,7 +483,8 @@ expect_code "cell ports of a missing cell is 121" 121 bento cell ports p0-a nope
 cx p0-a one -- sh -c "printf 'ports:\n  web: 5175\n' > app/bento.yaml" >/dev/null 2>&1
 check "aliases are read at request time" test "$(hcurl web.one.stew)" = api-of-one
 expect_code "restart" 0 bento restart p0-a
-check "after a restart: the proxy is published again" test "$(cell_out p0-a two -- docker ps -q >/dev/null; curl -sS -m 10 --retry 5 --retry-connrefused --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>&1)" = served-by-two
+check "after a restart: the proxy is published again" test "$(curl -sf -m 10 --retry 10 --retry-all-errors --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>/dev/null)" = served-by-two
+check "after a restart: a cell that never used docker has no dockerd" sh -c "'$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/two/' </dev/null >/dev/null && ! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/e2e-stew-k3fq/' </dev/null >/dev/null"
 expect_code "stop the box" 0 bento stop p0-a
 check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 bento start p0-a >/dev/null 2>&1

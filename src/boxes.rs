@@ -113,7 +113,10 @@ pub fn config_changed(st: &BoxState, config: Option<&Config>) -> bool {
 /// msb hands a box the host's DNS servers once, when it boots: after a
 /// network change its names stop resolving until it is restarted.
 pub fn dns_stale(st: &BoxState) -> bool {
-    match (st.boot.as_ref().and_then(|b| b.host_dns.as_ref()), util::host_dns()) {
+    match (
+        st.boot.as_ref().and_then(|b| b.host_dns.as_ref()),
+        util::host_dns(),
+    ) {
         (Some(booted), Some(now)) => *booted != now,
         _ => false,
     }
@@ -569,6 +572,9 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
         .check("booting the box")
         .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
     for e in &config.copy {
+        if e.if_missing && exists(sb, &e.guest).await? {
+            continue;
+        }
         copy_in(sb, &e.host, &e.guest, &env).await?;
     }
     exec::script(
@@ -588,6 +594,12 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     });
     state::save(instance, st)?;
     Ok(())
+}
+
+/// Whether a guest path exists (a dangling link counts).
+async fn exists(sb: &Sandbox, guest_path: &str) -> Result<bool> {
+    let out = exec::script(sb, r#"[ -e "$1" ] || [ -L "$1" ]"#, &[guest_path], &[]).await?;
+    Ok(out.code == 0)
 }
 
 /// A `copy` entry: the host file or dir, replacing the guest path.
@@ -627,10 +639,16 @@ fn warn_config(st: &BoxState, config: Option<&Config>) {
 
 // -------------------------------------------------------------- stop and rm
 
-/// Stop a running box: its processes get SIGHUP, then SIGKILL after 5 s,
+/// Stop a running box: each cell stops (its processes, then its dockerd and
+/// its containers), every other process gets SIGHUP, then SIGKILL after 5 s,
 /// then the VM stops.
 async fn halt(st: &BoxState, sb: Option<&Sandbox>) -> Result<()> {
     if let Some(sb) = sb {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            exec::script(sb, guest::STOP_CELLS, &[], &[]),
+        )
+        .await;
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
             exec::script(sb, guest::HANGUP_ALL, &[], &[]),
@@ -880,11 +898,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            fail::code_of(
-                &mounts(&bad, Path::new("/d"))
-                    .err()
-                    .unwrap()
-            ),
+            fail::code_of(&mounts(&bad, Path::new("/d")).err().unwrap()),
             fail::OTHER
         );
         // the spec changes with the mounts
