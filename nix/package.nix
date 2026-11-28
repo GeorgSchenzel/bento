@@ -16,18 +16,18 @@ let
   # bento finds it through MSB_PATH and MSB_LIBKRUNFW_PATH.
   # Keep in sync with the microsandbox dependency in Cargo.toml: bumping it
   # requires new hashes below.
-  msbVersion = "0.7.15";
+  msbVersion = "0.8.3";
   libkrunfwVersion = "5.6.1";
   release = "https://github.com/superradcompany/microsandbox/releases/download/v${msbVersion}";
 
   targets = {
     aarch64-linux = {
       arch = "aarch64";
-      bundleHash = "sha256-Gs5eY7tXkwNPDor+fXPGrz5KKwXLW5KHyy2kJSCik9U=";
+      bundleHash = "sha256-YzGynmE7OBthjXlp4kvT/MPRN+uvL5WwKdOLl+8wJ7k=";
     };
     x86_64-linux = {
       arch = "x86_64";
-      bundleHash = "sha256-N//Hv3srl3qwBPYg9HrkRm8CGpuIDJT0b2l8Vs9pMrc=";
+      bundleHash = "sha256-quK+xkiJDuiieP4GCYHCstrTEzAlKYYLDZJOxIet0S0=";
     };
   };
   target = targets.${stdenv.hostPlatform.system};

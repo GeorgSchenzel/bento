@@ -1,3 +1,7 @@
+// msb 0.8's futures nest deeply: the release build needs more than 128 to lay
+// out `boxes::create`
+#![recursion_limit = "256"]
+
 mod boxes;
 mod cells;
 mod config;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use microsandbox::sandbox::{Sandbox, SandboxHandle, SandboxStatus};
+use microsandbox::sandbox::{Sandbox, SandboxStatus};
 use microsandbox::{MicrosandboxError, NetworkPolicy, NetworkProfile};
 use microsandbox_image::ext4::{format_ext4, Ext4FormatOptions};
 use serde::Serialize;
@@ -23,11 +23,17 @@ use crate::util;
 /// Bump when what a box's msb spec means changes: recreates every box at
 /// its next boot (keeping its data disk).
 const BOX_SPEC_VERSION: &str = "box-v4.0";
-/// Image of every box, pinned (multi-arch index digest). The box's store
+/// Image of every box, pinned by its platform's manifest digest (msb 0.8
+/// checks a pinned digest against the platform manifest it pulls, so the
+/// multi-arch index digest, sha256:ff480dbb…, never matches). The box's store
 /// starts as a copy of its `/nix` (guest::BOOTSTRAP); bump it deliberately:
 /// a box's existing store keeps the old image's nix.
+#[cfg(target_arch = "x86_64")]
 pub const IMAGE: &str =
-    "mirror.gcr.io/nixos/nix@sha256:ff480dbb23511aa1c10710aa068ceea5b93fed9bfce5f5379f3a6b07282cbc7b";
+    "mirror.gcr.io/nixos/nix@sha256:62c506c32c75395163676006f0c00d75c31578fffaac1167d600289f72477b78";
+#[cfg(target_arch = "aarch64")]
+pub const IMAGE: &str =
+    "mirror.gcr.io/nixos/nix@sha256:16aaa9cad8d32a669c4c515fde477c9da0a473ddd545bac024597f8704ae24ba";
 const CPUS: u8 = 4;
 const MEMORY_MIB: u32 = 8192;
 
@@ -52,7 +58,9 @@ fn load_box(instance: &Instance, name: &str) -> Result<BoxState> {
     state::load(instance, name)?.ok_or_else(|| fail::no_box(name))
 }
 
-async fn handle(msb_name: &str) -> Result<Option<SandboxHandle>> {
+/// The box's msb sandbox, looked up (never started; but an exec on it starts
+/// a stopped one, so callers check its status first).
+async fn handle(msb_name: &str) -> Result<Option<Sandbox>> {
     match Sandbox::get(msb_name).await {
         Ok(h) => Ok(Some(h)),
         Err(MicrosandboxError::SandboxNotFound(_)) => Ok(None),
@@ -81,7 +89,7 @@ pub async fn state_of(instance: &Instance, st: &BoxState) -> Result<&'static str
     }
     Ok(match handle(&st.msb_name).await? {
         None => "unknown",
-        Some(h) if is_running(h.status_snapshot()) => "running",
+        Some(h) if is_running(h.status().await?) => "running",
         Some(_) => "stopped",
     })
 }
@@ -163,7 +171,7 @@ pub async fn create(
         // a failed create removes what it made
         if let Ok(Some(h)) = handle(&st.msb_name).await {
             let _ = h.stop().await;
-            let _ = h.remove().await;
+            let _ = Sandbox::remove(&st.msb_name).await;
         }
         let _ = state::remove_dir(&instance.box_dir(name));
         drop(lock);
@@ -210,7 +218,8 @@ pub async fn start(instance: &Instance, name: &str) -> Result<BoxState> {
             warn_config(&st, Some(&config));
         }
         None => {
-            boot(instance, &config, &mut st).await?;
+            // a detached sandbox: dropping it leaves it running
+            let _ = boot(instance, &config, &mut st).await?;
         }
     }
     Ok(st)
@@ -227,7 +236,7 @@ pub async fn restart(instance: &Instance, name: &str) -> Result<BoxState> {
     if let Some(sb) = running_handle(&st).await? {
         halt(&st, Some(&sb)).await?;
     }
-    boot(instance, &config, &mut st).await?;
+    let _ = boot(instance, &config, &mut st).await?;
     Ok(st)
 }
 
@@ -244,19 +253,16 @@ fn check_ready(st: &BoxState) -> Result<()> {
     Ok(())
 }
 
-/// The box, connected, when it runs.
+/// The box, when it runs (msb connects at its first exec).
 async fn running_handle(st: &BoxState) -> Result<Option<Sandbox>> {
     let Some(h) = handle(&st.msb_name).await? else {
         return Ok(None);
     };
-    if !is_running(h.status_snapshot()) {
-        return Ok(None);
-    }
-    match h.connect().await {
-        Ok(sb) => Ok(Some(sb)),
-        Err(MicrosandboxError::SandboxNotRunning(_)) => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("connecting to box '{}'", st.name)),
-    }
+    let status = h
+        .status()
+        .await
+        .with_context(|| format!("looking up box '{}'", st.name))?;
+    Ok(is_running(status).then_some(h))
 }
 
 /// A running box for exec, enter and cp: boots a stopped one through the
@@ -431,15 +437,15 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     let want = spec_of(&m);
     check_port(st.ip, config.proxy.port)?;
     let existing = handle(&st.msb_name).await?;
-    let label = existing.as_ref().map(|h| util::label(h, "bento.spec"));
+    let label = match &existing {
+        Some(h) => Some(util::label(h, "bento.spec").await),
+        None => None,
+    };
     let changed = st.boot.is_some() && config_changed(st, Some(config));
     let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want, changed) {
-        Plan::Start => {
-            let h = existing.expect("plan Start has a sandbox");
-            h.start_detached()
-                .await
-                .with_context(|| format!("starting box '{}'", st.name))?
-        }
+        Plan::Start => Sandbox::start_detached(&st.msb_name)
+            .await
+            .with_context(|| format!("starting box '{}'", st.name))?,
         p => {
             if let Some(h) = existing {
                 if p == Plan::Recreate {
@@ -449,7 +455,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
                     );
                 }
                 let _ = h.stop().await;
-                h.remove()
+                Sandbox::remove(&st.msb_name)
                     .await
                     .with_context(|| format!("removing the old sandbox of box '{}'", st.name))?;
             }
@@ -634,7 +640,7 @@ async fn halt(st: &BoxState, sb: Option<&Sandbox>) -> Result<()> {
     let Some(h) = handle(&st.msb_name).await? else {
         return Ok(());
     };
-    if !is_running(h.status_snapshot()) {
+    if !is_running(h.status().await?) {
         return Ok(());
     }
     if let Err(e) = h.stop_with_timeout(Duration::from_secs(30)).await {
@@ -713,9 +719,9 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
             }
         };
         if let Some(h) = h {
-            if is_running(h.status_snapshot()) {
+            if h.status().await.is_ok_and(is_running) {
                 let stopping = async {
-                    let sb = h.connect().await.ok();
+                    let sb = Some(h.clone());
                     let fake = st.clone().unwrap_or_else(|| BoxState {
                         name: name.into(),
                         msb_name: msb_name.clone(),
@@ -729,7 +735,11 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                 };
                 step(stopping.await)?;
             }
-            step(h.remove().await.context("removing the sandbox"))?;
+            step(
+                Sandbox::remove(msb_name)
+                    .await
+                    .context("removing the sandbox"),
+            )?;
         }
     } else if !force {
         bail!("no config to find the sandbox by");

@@ -66,8 +66,8 @@ pub fn host_dns() -> Option<String> {
 }
 
 /// Label value of an existing sandbox, if any.
-pub fn label(handle: &microsandbox::sandbox::SandboxHandle, key: &str) -> Option<String> {
-    handle.config().ok()?.spec.labels.get(key).cloned()
+pub async fn label(sb: &Sandbox, key: &str) -> Option<String> {
+    sb.config().await.ok()?.local_spec()?.labels.get(key).cloned()
 }
 
 /// Run a script in a sandbox, forwarding its output live to stderr; fails on
