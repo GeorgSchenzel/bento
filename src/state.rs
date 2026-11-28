@@ -55,6 +55,9 @@ pub struct Boot {
     /// The proxy's port, published on the box's address (0: before the proxy).
     #[serde(default)]
     pub proxy_port: u16,
+    /// The host's DNS servers as msb handed them to the box (util::host_dns).
+    #[serde(default)]
+    pub host_dns: Option<String>,
 }
 
 impl BoxState {
@@ -160,10 +163,6 @@ impl Lock {
     /// The instance lock: name and address allocation.
     pub fn instance(instance: &Instance) -> Result<Lock> {
         Self::take(instance, "instance")
-    }
-
-    pub fn builder(instance: &Instance) -> Result<Lock> {
-        Self::take(instance, "builder")
     }
 
     fn take(instance: &Instance, name: &str) -> Result<Lock> {

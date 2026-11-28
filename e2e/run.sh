@@ -3,10 +3,10 @@
 # BENTO_HOME. Run with `just e2e`. Needs KVM, nix, network.
 #
 # It builds bento (`nix build .#bento`), writes a scratch instance config
-# (prefix p0-, loopback 127.78.0.0/24, nix_port 17762), creates the boxes
-# p0-a and p0-b, and removes them, the builder and every host process it
-# started (by PID) on exit. The instance's store (a few GB) is kept for the
-# next run unless E2E_CLEAN=1. It never touches the live boxes; it checks so
+# (prefix p0-, loopback 127.78.0.0/24), creates the boxes p0-a and p0-b
+# (each builds its own nix store, a few GB, on its data disk), and removes
+# them and every host process it started (by PID) on exit; E2E_CLEAN=1 also
+# removes the scratch instance. It never touches the live boxes; it checks so
 # by comparing the live msb processes and dirs before and after.
 #
 # Optional:
@@ -20,12 +20,11 @@
 #     home-manager presets do and have each run a shell command unprompted:
 #     E2E_CLAUDE_TOKEN (default ~/.config/bento/secrets/claude) and
 #     E2E_OPENCODE_AUTH (default ~/.local/share/opencode/auth.json), paths
-#   E2E_BENTO_HOME, E2E_NIX_PORT, E2E_LOOPBACK  override the scratch instance
+#   E2E_BENTO_HOME, E2E_LOOPBACK  override the scratch instance
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BH=${E2E_BENTO_HOME:-/tmp/bento-e2e}
-PORT=${E2E_NIX_PORT:-17762}
 NET=${E2E_LOOPBACK:-127.78.0.0/24}
 H=$BH/host
 export BENTO_HOME=$BH
@@ -85,10 +84,9 @@ cleanup() {
   section "cleanup"
   for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null; done
   for b in p0-a p0-b; do bento rm --force "$b" >/dev/null 2>&1 && echo "removed box $b"; done
-  bento builder rm >/dev/null 2>&1 && echo "removed the builder"
   live_snapshot >"$H/live-after.txt"
   if diff -u "$H/live-before.txt" "$H/live-after.txt" >"$H/live.diff"; then
-    ok "the live boxes and builder are untouched"
+    ok "the live boxes are untouched"
   else
     bad "the live instance changed (diff in $H/live.diff; a live box may have stopped on its own)"
   fi
@@ -104,10 +102,6 @@ mkdir -p "$H"
 live_snapshot >"$H/live-before.txt"
 trap 'cleanup; exit $?' EXIT
 trap 'exit 130' INT TERM
-
-if (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
-  echo "127.0.0.1:$PORT is busy; set E2E_NIX_PORT"; exit 1
-fi
 
 # --- the scratch instance's config ---------------------------------------
 REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes']['nixpkgs']['locked']['rev'])")
@@ -148,7 +142,7 @@ if [ "${E2E_AGENTS:-}" = 1 ]; then
 fi
 write_config() {
   cat >"$BH/config.yaml" <<EOF
-instance: {prefix: p0-, loopback: $NET, nix_port: $PORT}
+instance: {prefix: p0-, loopback: $NET}
 disk_gib: 8
 channels:
   e2e: {socket: $H/echo.sock}
@@ -226,10 +220,13 @@ expect_code "cp with two box paths is 120" 120 bento cp a:/x b:/y
 section "create"
 expect_code "create p0-a" 0 bento create p0-a
 check "a missing git token file is a warning" grep -q 'warning: git.missing.e2e.invalid' "$H/last.err"
+check "a fresh box builds its tools in itself" grep -q "building tool hello" "$H/last.err"
+check "... its /nix is its data disk's store" sh -c "'$B' exec p0-a -- findmnt -n -o SOURCE --mountpoint /nix </dev/null | grep -q '\[/nix\]\$'"
+check "... served by its own nix-daemon" sh -c "'$B' exec p0-a -- nix store info </dev/null 2>&1 | grep -q 'Store URL: daemon'"
+check "... which builds" sh -c "'$B' exec p0-a -- nix build --no-link --print-out-paths --impure --expr 'derivation { name = \"e2e\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [\"-c\" \"echo \$RANDOM > \$out\"]; }' </dev/null >/dev/null 2>&1"
 check "ls shows p0-a running" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"running\"'"
 expect_code "create of an existing name is 123" 123 bento create p0-a
 check "no box-level dockerd: docker is used from cells" sh -c "! '$B' exec p0-a -- docker info >/dev/null 2>&1 </dev/null"
-check "the box's builder is the instance's" sh -c "'$B' ls 2>&1 >/dev/null | grep -q '^builder: running'"
 expect_code "create -e" 0 bento create p0-b -e BOXVAR=b1
 check "create -e is set in the box" test "$(out_of p0-b -- printenv BOXVAR)" = b1
 expect_code "create -e of bento's own name is 120" 120 bento create p0-c -e PATH=/x
@@ -308,6 +305,7 @@ id1"
 check "after stop/start: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
 check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-2
 
+KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
 write_config "  E2E_ENV2: x"
 ls_of() { "$B" ls --json | json_get "[(b['state'], b['config_changed']) for b in d['boxes'] if b['name']=='$1']"; }
 check "a changed config shows as config_changed" test "$(ls_of p0-a)" = "[('running', True)]"
@@ -319,6 +317,8 @@ h
 id1"
 expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
 check "after a recreate: the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
+check "after a recreate: the store stays" sh -c "test -n '$KEEP' && '$B' exec p0-a -- nix path-info '$KEEP' </dev/null >/dev/null 2>&1"
+check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
 check "config_changed is false again" test "$(ls_of p0-a)" = "[('running', False)]"
 
 section "enter, stop under a command"

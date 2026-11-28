@@ -14,7 +14,6 @@ use crate::util;
 
 pub const DEFAULT_PREFIX: &str = "bento-";
 pub const DEFAULT_LOOPBACK: &str = "127.77.0.0/24";
-pub const DEFAULT_NIX_PORT: u16 = 17760;
 pub const DEFAULT_DISK_GIB: u64 = 64;
 pub const DEFAULT_PROXY_PORT: u16 = 7080;
 
@@ -39,7 +38,6 @@ pub struct Config {
 pub struct InstanceConfig {
     pub prefix: String,
     pub loopback: Loopback,
-    pub nix_port: u16,
 }
 
 /// The box's HTTP proxy to its cells (CELLS.md, Proxy): one port, published
@@ -76,7 +74,6 @@ impl Default for Config {
             instance: InstanceConfig {
                 prefix: DEFAULT_PREFIX.into(),
                 loopback: Loopback::parse(DEFAULT_LOOPBACK).expect("default loopback"),
-                nix_port: DEFAULT_NIX_PORT,
             },
             disk_gib: DEFAULT_DISK_GIB,
             proxy: ProxyConfig {
@@ -258,13 +255,6 @@ fn parse_instance(v: Value) -> Result<InstanceConfig> {
                 inst.loopback = Loopback::parse(&scalar_str("instance.loopback", &value)?)
                     .context("instance.loopback")?
             }
-            "nix_port" => {
-                inst.nix_port = value
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .filter(|n| *n >= 1024)
-                    .ok_or_else(|| anyhow!("instance.nix_port: expected a port, 1024 to 65535"))?
-            }
             other => bail!("unknown key `instance.{other}`"),
         }
     }
@@ -362,8 +352,8 @@ fn parse_tools(v: Value) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// A pinned flake ref the builder can fetch itself: never a local path (the
-/// builder sees no host paths) and never something `nix build` reads as a flag.
+/// A pinned flake ref the box can fetch itself: never a local path (a box
+/// sees no host paths) and never something `nix build` reads as a flag.
 pub fn check_flake_ref(name: &str, flake: &str) -> Result<()> {
     if flake.is_empty() || flake.starts_with('-') || flake.chars().any(char::is_whitespace) {
         bail!("tools.{name}: '{flake}' is not a flake ref");
@@ -378,7 +368,7 @@ pub fn check_flake_ref(name: &str, flake: &str) -> Result<()> {
         "tarball+file:",
     ] {
         if flake.starts_with(local) {
-            bail!("tools.{name}: '{flake}' is a local path; the builder only fetches remote refs");
+            bail!("tools.{name}: '{flake}' is a local path; a box only builds refs it can fetch");
         }
     }
     if !flake.contains('#') {
@@ -548,7 +538,6 @@ mod tests {
 instance:
   prefix: bento-
   loopback: 127.77.0.0/24
-  nix_port: 17760
 disk_gib: 64
 proxy: {port: 7081}
 channels:
@@ -576,7 +565,6 @@ git:
     fn contract_example_parses() {
         let c = ok(FULL);
         assert_eq!(c.instance.prefix, "bento-");
-        assert_eq!(c.instance.nix_port, 17760);
         assert_eq!(c.proxy.port, 7081);
         assert_eq!(ok("").proxy.port, DEFAULT_PROXY_PORT);
         // sorted by name, ~ expanded
@@ -608,7 +596,7 @@ git:
         assert!(parse(Some(""), &explicit()).is_err());
         assert!(parse(Some("disk_gib: 2"), &explicit()).is_err());
         let c = parse(
-            Some("instance: {prefix: dev-, nix_port: 17761}"),
+            Some("instance: {prefix: dev-}"),
             &explicit(),
         )
         .unwrap();
@@ -630,8 +618,7 @@ git:
     #[test]
     fn bad_values_fail() {
         for (text, want) in [
-            ("instance: {nix_port: 80}", "nix_port"),
-            ("instance: {nix_port: 70000}", "nix_port"),
+            ("instance: {nix_port: 17760}", "instance.nix_port"),
             ("instance: {loopback: 10.0.0.0/24}", "127.0.0.0/8"),
             ("instance: {loopback: 127.77.0.5/24}", "host bits"),
             ("instance: {loopback: 127.77.0.0/31}", "8 to 30"),

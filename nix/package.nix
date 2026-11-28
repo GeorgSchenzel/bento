@@ -56,7 +56,7 @@ rustPlatform.buildRustPackage {
   pname = "bento";
   version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
 
-  # builder.rs embeds the tools flake and its files (bento-run.c, the cell
+  # guest.rs embeds the tools flake and its files (bento-run.c, the cell
   # scripts)
   src = lib.fileset.toSource {
     root = ../.;
@@ -91,7 +91,7 @@ rustPlatform.buildRustPackage {
   passthru = { inherit runtime; };
 
   meta = {
-    description = "Local VM sandboxes for agents, on microsandbox and a shared nix store";
+    description = "Local VM sandboxes for agents, on microsandbox";
     mainProgram = "bento";
     platforms = lib.attrNames targets;
   };

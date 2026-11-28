@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
 use microsandbox::sandbox::Sandbox;
-use microsandbox::{ExecEvent, MicrosandboxError};
+use microsandbox::ExecEvent;
 
 /// FNV-1a: a stable fingerprint for sandbox labels (std's hasher may change
 /// between Rust releases; a changed fingerprint recreates a sandbox).
@@ -18,10 +18,10 @@ pub fn fingerprint(parts: &[&str]) -> String {
     format!("{h:016x}")
 }
 
-/// The host's primary DNS servers: what msb forwards a sandbox's DNS to. msb
+/// The host's primary DNS servers: what msb forwards a box's DNS to. msb
 /// reads them (macOS dynamic store, /etc/resolv.conf on Linux) once, when the
-/// sandbox boots, so after a network change a running sandbox keeps asking the
-/// old network's servers and name lookups fail. None when they can't be read.
+/// box boots, so after a network change a running box keeps asking the old
+/// network's servers and name lookups fail. None when they can't be read.
 #[cfg(target_os = "linux")]
 pub fn host_dns() -> Option<String> {
     let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
@@ -65,42 +65,9 @@ pub fn host_dns() -> Option<String> {
     (!servers.is_empty()).then(|| servers.join(" "))
 }
 
-/// Remember the host DNS a sandbox booted with (see `host_dns`).
-pub fn record_dns(path: &Path) {
-    let _ = match host_dns() {
-        Some(dns) => std::fs::write(path, dns),
-        None => std::fs::remove_file(path),
-    };
-}
-
-/// The host DNS changed since the sandbox recorded at `path` booted: its DNS
-/// is stale until it is restarted.
-pub fn dns_stale(path: &Path) -> bool {
-    match (std::fs::read_to_string(path), host_dns()) {
-        (Ok(booted), Some(now)) => booted != now,
-        _ => false,
-    }
-}
-
 /// Label value of an existing sandbox, if any.
 pub fn label(handle: &microsandbox::sandbox::SandboxHandle, key: &str) -> Option<String> {
     handle.config().ok()?.spec.labels.get(key).cloned()
-}
-
-/// Stop and remove a sandbox; a missing one is fine.
-pub async fn remove_sandbox(name: &str) -> Result<bool> {
-    let handle = match Sandbox::get(name).await {
-        Ok(handle) => handle,
-        Err(MicrosandboxError::SandboxNotFound(_)) => return Ok(false),
-        Err(err) => return Err(err).with_context(|| format!("looking up sandbox '{name}'")),
-    };
-    // stopping an already stopped sandbox fails; removal is what matters
-    let _ = handle.stop().await;
-    handle
-        .remove()
-        .await
-        .with_context(|| format!("removing sandbox '{name}'"))?;
-    Ok(true)
 }
 
 /// Run a script in a sandbox, forwarding its output live to stderr; fails on
@@ -172,7 +139,7 @@ mod tests {
 
     #[test]
     fn fingerprint_is_stable() {
-        // a changed value recreates every builder and box: never change it
+        // a changed value recreates every box: never change it
         assert_eq!(fingerprint(&["a", "b"]), fingerprint(&["a", "b"]));
         assert_ne!(fingerprint(&["ab"]), fingerprint(&["a", "b"]));
         assert_eq!(fingerprint(&[]), "cbf29ce484222325");

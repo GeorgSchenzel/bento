@@ -1,6 +1,6 @@
 {
-  # Embedded into the bento binary and built by the builder VM into the GC
-  # root /nix/var/nix/gcroots/bento/tools; every box gets its bin/ on PATH.
+  # Embedded into the bento binary and built in each box, into its store's
+  # GC root /nix/var/nix/gcroots/bento/tools; the box gets its bin/ on PATH.
   description = "bento box tools";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -63,7 +63,7 @@
               just
               python3
               uv
-              socat # channel shims and nix forwarding
+              socat # channel shims
               ncurses # terminfo for the host's TERM
               iproute2 # cells' namespaces and veths
               nftables # cells' NAT

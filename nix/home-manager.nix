@@ -111,7 +111,7 @@ in
       tool = lib.mkOption {
         type = lib.types.str;
         default = "${nixpkgsRef}#claude-code";
-        description = "Flake ref of claude, built by the builder.";
+        description = "Flake ref of claude, built in each box.";
       };
       accounts = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;

@@ -1,5 +1,5 @@
 {
-  description = "bento: local VM sandboxes for agents, on microsandbox and a shared nix store";
+  description = "bento: local VM sandboxes for agents, on microsandbox";
 
   inputs = {
     # Used to build the bento package.

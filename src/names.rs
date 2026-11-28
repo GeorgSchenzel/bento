@@ -32,8 +32,7 @@ fn check_name(kind: &str, name: &str) -> anyhow::Result<()> {
 }
 
 /// `instance.prefix`: like a box name, at most 24 bytes, so a msb name
-/// stays short. Box names never contain '_', so `<prefix>_builder` can't be a
-/// box's msb name.
+/// stays short.
 pub fn check_prefix(prefix: &str) -> Result<(), String> {
     let ok = !prefix.is_empty()
         && prefix.len() <= 24
@@ -56,16 +55,6 @@ pub fn check_prefix(prefix: &str) -> Result<(), String> {
 /// The msb sandbox name of a box.
 pub fn msb_box(prefix: &str, name: &str) -> String {
     format!("{prefix}{name}")
-}
-
-/// The msb sandbox name of the instance's builder.
-pub fn msb_builder(prefix: &str) -> String {
-    format!("{prefix}_builder")
-}
-
-/// The msb sandbox name of the box that seeds a new store.
-pub fn msb_seed(prefix: &str) -> String {
-    format!("{prefix}_seed")
 }
 
 /// A POSIX-ish env name.
@@ -179,15 +168,8 @@ mod tests {
     }
 
     #[test]
-    fn builder_and_seed_never_clash_with_a_box() {
-        let prefix = "bento-";
-        for name in ["builder", "seed", "_builder"] {
-            let is_box = check_box(name).is_ok();
-            assert!(!is_box || msb_box(prefix, name) != msb_builder(prefix));
-            assert!(!is_box || msb_box(prefix, name) != msb_seed(prefix));
-        }
+    fn msb_names() {
         assert_eq!(msb_box("bento-", "x"), "bento-x");
-        assert_eq!(msb_builder("bento-"), "bento-_builder");
     }
 
     #[test]

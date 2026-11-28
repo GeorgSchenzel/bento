@@ -1,5 +1,4 @@
 mod boxes;
-mod builder;
 mod cells;
 mod config;
 mod cp;
@@ -9,7 +8,6 @@ mod guest;
 mod instance;
 mod names;
 mod state;
-mod store;
 mod util;
 
 use std::io::IsTerminal as _;
@@ -27,7 +25,7 @@ pub const CONTRACT: u32 = 2;
 #[derive(Debug, Parser)]
 #[command(
     name = "bento",
-    about = "Local VM sandboxes for agents: a box with its own disk, cells, an HTTP proxy to them, channels to host sockets, a shared nix store",
+    about = "Local VM sandboxes for agents: a box with its own disk, cells, an HTTP proxy to them, channels to host sockets, its own nix store",
     version = concat!(env!("CARGO_PKG_VERSION"), " (contract 2)"),
     disable_help_subcommand = true
 )]
@@ -131,13 +129,6 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Prepare the store and the builder (operator command)
-    Install,
-    /// A shell in the builder, or `restart` it (operator command)
-    Builder {
-        #[command(subcommand)]
-        action: Option<BuilderAction>,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -183,14 +174,6 @@ enum CellAction {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum BuilderAction {
-    /// Recreate the builder (cuts off nix builds in progress)
-    Restart,
-    /// Remove the builder (the store stays; the next boot recreates it)
-    Rm,
 }
 
 fn main() -> ExitCode {
@@ -336,44 +319,11 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
                 println!("{:w$}  {:8}  CONFIG", "NAME", "STATE");
                 for b in boxes {
                     let changed = if b.config_changed { "changed" } else { "" };
-                    println!("{:w$}  {:8}  {changed}", b.name, b.state);
-                }
-            }
-            if !json {
-                if let Some(config) = boxes::config_lenient(instance) {
-                    if let Some(status) = builder::Builder::new(instance, &config).status().await? {
-                        eprintln!("builder: {status}");
-                    }
+                    let dns = if b.dns_stale { "  (dns stale)" } else { "" };
+                    println!("{:w$}  {:8}  {changed}{dns}", b.name, b.state);
                 }
             }
             Ok(0)
-        }
-        Command::Install => {
-            check_host()?;
-            let config = boxes::config_strict(instance)?;
-            let b = builder::Builder::new(instance, &config);
-            let nix = b.ensure().await?;
-            b.ensure_tools(&config, &nix).await?;
-            eprintln!("bento: ready");
-            Ok(0)
-        }
-        Command::Builder { action } => {
-            let config = boxes::config_strict(instance)?;
-            let b = builder::Builder::new(instance, &config);
-            match action {
-                None => {
-                    need_tty("bento builder")?;
-                    b.enter().await
-                }
-                Some(BuilderAction::Restart) => {
-                    b.restart().await?;
-                    Ok(0)
-                }
-                Some(BuilderAction::Rm) => {
-                    b.remove().await?;
-                    Ok(0)
-                }
-            }
         }
     }
 }
@@ -392,18 +342,6 @@ async fn box_out(instance: &Instance, st: &state::BoxState, json: bool) -> Resul
 fn need_tty(what: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         return Err(fail::usage(format!("`{what}` needs a terminal")));
-    }
-    Ok(())
-}
-
-fn check_host() -> Result<()> {
-    let problems: Vec<String> = microsandbox::setup::diagnose()
-        .problems
-        .iter()
-        .map(|p| format!("{}\n  {}", p.headline, p.hints.join("\n  ")))
-        .collect();
-    if !problems.is_empty() {
-        anyhow::bail!("this host can't run boxes:\n{}", problems.join("\n"));
     }
     Ok(())
 }
@@ -840,6 +778,7 @@ mod tests {
                 ],
                 env_files: vec![("TOK".into(), d.join("tok"))],
                 proxy_port: 7080,
+                host_dns: None,
             }),
             cells: Default::default(),
         };
@@ -876,6 +815,7 @@ mod tests {
                 env: vec![("PATH".into(), "/p".into())],
                 env_files: vec![],
                 proxy_port: 7080,
+                host_dns: None,
             }),
             cells: Default::default(),
         };

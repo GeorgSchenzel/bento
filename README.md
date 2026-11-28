@@ -1,9 +1,9 @@
 # bento
 
 Local [microsandbox](https://microsandbox.dev) VMs for coding agents: each
-**box** has its own data disk (the workspace, HOME, its cells' docker), its
-own loopback address for its HTTP proxy, channels to host unix sockets, git
-credentials, and the shared nix store. A box holds **cells**: light
+**box** has its own data disk (the workspace, HOME, its nix store, its cells'
+docker), its own loopback address for its HTTP proxy, channels to host unix
+sockets and git credentials. A box holds **cells**: light
 sandboxes, one per stew, each with its own dir, network namespace and dockerd. No host dir is ever mounted
 read-write: files go in and out with `bento cp` or `bento exec`. bento knows
 nothing of repos or agents; agents are tools and config files (see the
@@ -31,9 +31,8 @@ bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL 
 bento cell ls <name> [--json]            never boots the box
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
-bento ls [--json]
+bento ls [--json]                        a box's state, a changed config, stale DNS
 bento claude|opencode <name> [args…]     exec -i -t -- <agent> …
-bento install | builder [restart|rm]     operator commands
 ```
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
@@ -42,17 +41,23 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 
 ## How it works
 
-- One **builder** VM per instance owns the store and runs `nix-daemon`,
-  published on host `127.0.0.1:<instance.nix_port>`; boxes mount the store
-  read-only and reach the daemon as `host.microsandbox.internal`. Tools from
-  the config (`tools:`, pinned flake refs) are built by the builder through
-  `exec`, with their own GC roots; the embedded tools (`tools/flake.nix`) hold
-  what bento itself needs in a box.
+- **nix**: each box owns its store, on its data disk (`/bento/data/nix`, bound
+  over `/nix`), seeded at its first boot from the image's own `/nix`, and runs
+  `nix-daemon` for it. Every boot builds what changed in the box: the embedded
+  tools (`tools/flake.nix`, what bento itself needs in a box; the first boot
+  downloads about 1 GB, the store starts at about 3 GB) and each config tool
+  (`tools:`, refs the box can fetch, never a host path), each with its GC root.
+  A recreate keeps the store; `rm` deletes it.
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
   mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and
   recreates; `rm` deletes it. The rootfs is reset when a box is recreated (its
-  global config changed).
+  global config changed). Its size is fixed at the first create (`disk_gib`,
+  64 by default).
+- **Network**: a box reaches the internet and msb's DNS, never the host's own
+  services (channels are the way to them). msb hands a box the host's DNS
+  servers when it boots; after the host's network changed, `ls` says
+  `dns stale` until the box is restarted.
 - **Cells** (`tools/bento-cell.sh`, in the box): a record and docker data
   under `/bento/data/cells/<cell>/`, the dir `/workspace/<cell>`, a network
   namespace `/var/run/netns/<cell>` with a veth pair (a /30 from 10.200/16)
@@ -83,10 +88,10 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 - **exec** runs every command through `bento-run` (`tools/bento-run.c`), so a
   dropped connection gives the command SIGHUP, then SIGKILL after 5 s.
 - **Instances**: `BENTO_HOME` (default `~/.local/share/bento`) holds the
-  store, the boxes' state and microsandbox's own home (`MSB_HOME`, at most 56
+  boxes' state and microsandbox's own home (`MSB_HOME`, at most 56
   bytes), so a dev instance never sees another's boxes. With `BENTO_HOME` set,
   the config is `$BENTO_HOME/config.yaml` and must set `instance` (prefix,
-  loopback range, nix_port).
+  loopback range).
 
 ## Config
 

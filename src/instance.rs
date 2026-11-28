@@ -85,11 +85,6 @@ impl Instance {
     pub fn locks_dir(&self) -> PathBuf {
         self.root.join("locks")
     }
-
-    /// The shared nix store's backing dir (`<store>/nix` is `/nix`).
-    pub fn store_dir(&self) -> PathBuf {
-        self.root.join("store")
-    }
 }
 
 /// Drop `.` components and a trailing slash, so lengths and prefixes compare
@@ -129,7 +124,6 @@ mod tests {
             i.boxes_dir(),
             i.box_dir("x"),
             i.locks_dir(),
-            i.store_dir(),
         ] {
             assert!(p.starts_with("/tmp/b1"), "{}", p.display());
             assert!(!p.starts_with("/home/u"), "{}", p.display());

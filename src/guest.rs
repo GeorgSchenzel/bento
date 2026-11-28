@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::config::Config;
 use crate::util::sh_quote;
 
-/// The embedded tools' GC root (builder.rs builds it).
+/// The embedded tools' GC root (built in the box, see BOOTSTRAP).
 pub const TOOLS: &str = "/nix/var/nix/gcroots/bento/tools";
 /// The config's tools, one GC root each.
 pub const EXTRA: &str = "/nix/var/nix/gcroots/bento/extra";
@@ -30,7 +30,12 @@ pub const GIT: &str = "/bento/git";
 pub const CHANNELS: &str = "/run/bento";
 /// bento's own sockets, logs and pids in the box.
 pub const SYS: &str = "/run/bento-sys";
-pub const NIX_SOCK: &str = "/run/bento-sys/nix.sock";
+/// The box's own nix-daemon (BOOTSTRAP starts it).
+pub const NIX_SOCK: &str = "/nix/var/nix/daemon-socket/socket";
+/// The image's bash: before the first boot's tools exist, it is all there is.
+pub const IMAGE_BASH: &str = "/nix/var/nix/profiles/default/bin/bash";
+/// Where BOOTSTRAP finds the tools flake's files.
+pub const FLAKE_DIR: &str = "/bento/flake";
 pub const GITCONFIG: &str = "/etc/bento/gitconfig";
 pub const WORKSPACE: &str = "/workspace";
 
@@ -172,9 +177,9 @@ pub struct BootInput<'a> {
     pub identity: Option<(String, String)>,
 }
 
-/// Runs as root at every boot, before anything else: binds the data disk's
+/// Runs as root at every boot, after BOOTSTRAP: binds the data disk's
 /// dirs and the read-only files, writes git's config, starts the channel
-/// shims and nix forwarding, brings up the cells (bento-cell boot: NAT, the
+/// shims, brings up the cells (bento-cell boot: NAT, the
 /// resolver, the proxy, every cell with a record), and returns once each
 /// answers.
 pub fn boot_script(input: &BootInput) -> String {
@@ -251,12 +256,9 @@ rofile() {{
     // after msb wrote /etc/resolv.conf (bento-cell points it at the in-box
     // resolver).
     s.push_str(&format!(
-        r#"rm -f {NIX_SOCK}
-setsid -f socat UNIX-LISTEN:{NIX_SOCK},fork TCP:host.microsandbox.internal:{port} </dev/null >"$S/nix-fwd.log" 2>&1
-mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
+        r#"mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
 {CELL_TOOL} boot {proxy} >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
 "#,
-        port = c.instance.nix_port,
         proxy = c.proxy.port,
     ));
     for (ch, _) in c.channel_ports() {
@@ -266,12 +268,91 @@ mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
             name = ch.name
         ));
     }
-    s.push_str(
-        r#"i=0; until timeout 10 nix store info >/dev/null 2>"$S/nix-check.log"; do i=$((i+1)); [ $i -gt 50 ] && fail "the builder's nix daemon doesn't answer" "$S/nix-check.log"; sleep 0.2; done
-"#,
-    );
     s
 }
+
+/// The tools flake's files, written to FLAKE_DIR before BOOTSTRAP.
+pub const FLAKE_FILES: &[(&str, &str)] = &[
+    ("flake.nix", include_str!("../tools/flake.nix")),
+    ("flake.lock", include_str!("../tools/flake.lock")),
+    ("bento-run.c", include_str!("../tools/bento-run.c")),
+    ("bento-cell.sh", include_str!("../tools/bento-cell.sh")),
+    ("bento-dockerd.py", include_str!("../tools/bento-dockerd.py")),
+    ("bento-proxy.py", include_str!("../tools/bento-proxy.py")),
+];
+
+/// The tools flake's fingerprint: BOOTSTRAP rebuilds the tools when it changes.
+pub fn tools_hash() -> String {
+    let files: Vec<&str> = FLAKE_FILES.iter().flat_map(|(n, c)| [*n, *c]).collect();
+    crate::util::fingerprint(&files)
+}
+
+/// The box's own nix, run by IMAGE_BASH at every boot before the boot script
+/// (`$1` the tools' hash, then a name and a flake ref per config tool). The
+/// store lives on the data disk (`/bento/data/nix`), seeded from the image's
+/// own `/nix` at the first boot and bound over `/nix` (with the image's
+/// mount: its profile has none, and the tools are in the store it binds);
+/// nix-daemon serves it; the tools flake and each config tool whose ref
+/// changed are built in it, each with its GC root. The store outlives
+/// recreates (the rootfs is the image again).
+pub const BOOTSTRAP: &str = r#"set -eu
+export PATH=/nix/var/nix/profiles/default/bin
+export NIX_SSL_CERT_FILE=/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt
+export NIX_CONFIG='experimental-features = nix-command flakes'
+S=/run/bento-sys D=/bento/data
+mkdir -p "$S"
+fail() { echo "bento: $1" >&2; [ -n "${2:-}" ] && tail -n 20 "$2" >&2; exit 1; }
+bound=
+while read -r _ _ _ _ mp _; do [ "$mp" = /nix ] && bound=1; done </proc/self/mountinfo
+if [ -z "$bound" ]; then
+  mount=
+  for m in /nix/store/*-util-linux-minimal-*-mount/bin/mount; do mount=$m; done
+  [ -x "$mount" ] || fail "the image has no mount"
+  if [ ! -e $D/nix/var/nix/db/db.sqlite ]; then
+    echo "bento: seeding the box's nix store from its image" >&2
+    rm -rf $D/nix.seed
+    mkdir -p $D/nix.seed
+    cp -a /nix/. $D/nix.seed/
+    mv -T $D/nix.seed $D/nix
+  fi
+  "$mount" --bind $D/nix /nix
+fi
+export NIX_REMOTE=unix:///nix/var/nix/daemon-socket/socket
+if ! timeout 10 nix store info >/dev/null 2>&1; then
+  rm -f /nix/var/nix/daemon-socket/socket
+  # no build users and no sandbox: builds run as root in the box
+  NIX_CONFIG='sandbox = false
+build-users-group =
+experimental-features = nix-command flakes
+substituters = https://cache.nixos.org
+trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='     NIX_REMOTE= nohup nix-daemon </dev/null >"$S/nix-daemon.log" 2>&1 &
+  i=0
+  until timeout 10 nix store info >/dev/null 2>"$S/nix-check.log"; do
+    i=$((i+1)); [ $i -gt 50 ] && fail "the box's nix daemon doesn't answer: $(tail -n 3 "$S/nix-check.log")" "$S/nix-daemon.log"; sleep 0.2
+  done
+fi
+T=/nix/var/nix/gcroots/bento/tools X=/nix/var/nix/gcroots/bento/extra
+mkdir -p /nix/var/bento/extra $X
+if [ "$(cat /nix/var/bento/tools.hash 2>/dev/null)" != "$1" ] || [ ! -e $T ]; then
+  echo "bento: building the box's tools (the first boot downloads ~1 GB)" >&2
+  # without a sandbox, nix refuses every build while the fake HOME exists
+  rm -rf /homeless-shelter
+  nix build path:/bento/flake#default --out-link $T >"$S/tools.log" 2>&1 ||
+    fail "building the box's tools failed" "$S/tools.log"
+  echo "$1" >/nix/var/bento/tools.hash
+fi
+shift
+while [ $# -ge 2 ]; do
+  name=$1 ref=$2
+  shift 2
+  [ "$(cat /nix/var/bento/extra/$name.ref 2>/dev/null)" = "$ref" ] && [ -e $X/$name ] && continue
+  echo "bento: building tool $name ($ref)" >&2
+  rm -rf /homeless-shelter
+  NIXPKGS_ALLOW_UNFREE=1 nix build --impure "$ref" --out-link $X/$name >"$S/tool-$name.log" 2>&1 ||
+    fail "building tool $name ($ref) failed" "$S/tool-$name.log"
+  printf %s "$ref" >/nix/var/bento/extra/$name.ref
+done
+"#;
 
 /// Copies a `copy` entry in: replaces the guest path with the archive's
 /// single top-level entry (named `$2` in it), extracted into `$1`.
@@ -424,7 +505,8 @@ git: {github.com: /t1, gitlab.com: /t2}
         assert!(s.contains("UNIX-LISTEN:/run/bento/stew.sock,fork,mode=666"));
         assert!(s.contains("UNIX-LISTEN:/run/bento/wok.sock"));
         assert!(s.contains("VSOCK-CONNECT:2:6001,"));
-        assert!(s.contains("TCP:host.microsandbox.internal:17760"));
+        // nix is the box's own (BOOTSTRAP), nothing reaches the host for it
+        assert!(!s.contains("host.microsandbox.internal") && !s.contains("nix-daemon"));
         assert!(s.contains("-b 32768"));
         // no box-level dockerd: docker runs per cell
         assert!(!s.contains("dockerd") && !s.contains("/var/lib/docker"));
@@ -481,7 +563,7 @@ git: {github.com: /t1, gitlab.com: /t2}
 
     #[test]
     fn helper_scripts_parse() {
-        for s in [COPY_IN, EXTRACT, STAT, ARCHIVE, HANGUP_ALL] {
+        for s in [COPY_IN, EXTRACT, STAT, ARCHIVE, HANGUP_ALL, BOOTSTRAP] {
             let out = std::process::Command::new("bash")
                 .args(["-n", "-c", s])
                 .output()

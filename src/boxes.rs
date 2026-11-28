@@ -11,7 +11,6 @@ use microsandbox::{MicrosandboxError, NetworkPolicy, NetworkProfile};
 use microsandbox_image::ext4::{format_ext4, Ext4FormatOptions};
 use serde::Serialize;
 
-use crate::builder::Builder;
 use crate::config::{self, Config};
 use crate::exec;
 use crate::fail::{self, fail};
@@ -19,12 +18,16 @@ use crate::guest::{self, BootInput};
 use crate::instance::Instance;
 use crate::names;
 use crate::state::{self, Boot, BoxState, Lock, Phase};
-use crate::store;
 use crate::util;
 
 /// Bump when what a box's msb spec means changes: recreates every box at
 /// its next boot (keeping its data disk).
-const BOX_SPEC_VERSION: &str = "box-v3.0";
+const BOX_SPEC_VERSION: &str = "box-v4.0";
+/// Image of every box, pinned (multi-arch index digest). The box's store
+/// starts as a copy of its `/nix` (guest::BOOTSTRAP); bump it deliberately:
+/// a box's existing store keeps the old image's nix.
+pub const IMAGE: &str =
+    "mirror.gcr.io/nixos/nix@sha256:ff480dbb23511aa1c10710aa068ceea5b93fed9bfce5f5379f3a6b07282cbc7b";
 const CPUS: u8 = 4;
 const MEMORY_MIB: u32 = 8192;
 
@@ -88,6 +91,8 @@ pub struct Record {
     pub name: String,
     pub state: &'static str,
     pub config_changed: bool,
+    /// The host's DNS servers changed since the box booted (see dns_stale).
+    pub dns_stale: bool,
 }
 
 pub fn config_changed(st: &BoxState, config: Option<&Config>) -> bool {
@@ -97,11 +102,22 @@ pub fn config_changed(st: &BoxState, config: Option<&Config>) -> bool {
     }
 }
 
+/// msb hands a box the host's DNS servers once, when it boots: after a
+/// network change its names stop resolving until it is restarted.
+pub fn dns_stale(st: &BoxState) -> bool {
+    match (st.boot.as_ref().and_then(|b| b.host_dns.as_ref()), util::host_dns()) {
+        (Some(booted), Some(now)) => *booted != now,
+        _ => false,
+    }
+}
+
 pub async fn record(instance: &Instance, st: &BoxState, config: Option<&Config>) -> Result<Record> {
+    let state = state_of(instance, st).await?;
     Ok(Record {
         name: st.name.clone(),
-        state: state_of(instance, st).await?,
+        state,
         config_changed: config_changed(st, config),
+        dns_stale: state == "running" && dns_stale(st),
     })
 }
 
@@ -113,6 +129,7 @@ pub async fn create(
     env: Vec<(String, String)>,
 ) -> Result<BoxState> {
     names::check_box(name)?;
+    check_host()?;
     let config = config_strict(instance)?;
     let msb_name = names::msb_box(&config.instance.prefix, name);
     let (mut st, lock) = {
@@ -156,6 +173,22 @@ pub async fn create(
     state::save(instance, &st)?;
     drop(lock);
     Ok(st)
+}
+
+/// msb's own check that this host can run VMs (KVM and the like).
+fn check_host() -> Result<()> {
+    let problems: Vec<String> = microsandbox::setup::diagnose()
+        .problems
+        .iter()
+        .map(|p| format!("{}\n  {}", p.headline, p.hints.join("\n  ")))
+        .collect();
+    if !problems.is_empty() {
+        return Err(fail(
+            fail::OTHER,
+            format!("this host can't run boxes:\n{}", problems.join("\n")),
+        ));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------- start
@@ -317,7 +350,6 @@ pub fn ensure_disk(path: &Path, gib: u64) -> Result<()> {
 
 /// The msb mounts of a box, as (guest, host, kind) for the spec fingerprint.
 struct Mounts {
-    nix: PathBuf,
     disk: PathBuf,
     /// `files` entries: msb mount path, canonical host path, is a dir.
     files: Vec<(String, PathBuf, bool)>,
@@ -327,7 +359,7 @@ struct Mounts {
     proxy_port: u16,
 }
 
-fn mounts(config: &Config, nix: &Path, disk: &Path) -> Result<Mounts> {
+fn mounts(config: &Config, disk: &Path) -> Result<Mounts> {
     let mut files = vec![];
     for (i, e) in config.files.iter().enumerate() {
         let host = std::fs::canonicalize(&e.host)
@@ -363,7 +395,6 @@ fn mounts(config: &Config, nix: &Path, disk: &Path) -> Result<Mounts> {
         .map(|(c, port)| (c.socket.clone(), port))
         .collect();
     Ok(Mounts {
-        nix: nix.to_path_buf(),
         disk: disk.to_path_buf(),
         files,
         git,
@@ -374,10 +405,10 @@ fn mounts(config: &Config, nix: &Path, disk: &Path) -> Result<Mounts> {
 
 fn spec_of(m: &Mounts) -> String {
     let desc = format!(
-        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-        m.nix, m.disk, m.files, m.git, m.channels, m.proxy_port
+        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{:?}|{}",
+        m.disk, m.files, m.git, m.channels, m.proxy_port
     );
-    util::fingerprint(&[store::IMAGE, &desc])
+    util::fingerprint(&[IMAGE, &desc])
 }
 
 /// msb fails a boot on a host port that is taken: say which, before.
@@ -390,16 +421,13 @@ fn check_port(ip: Ipv4Addr, port: u16) -> Result<()> {
     })
 }
 
-/// The full start path: builder and tools, disk, the msb sandbox (created,
-/// recreated or started), then `init`. A failed boot leaves the box
-/// stopped, so the next boot starts over.
+/// The full start path: disk, the msb sandbox (created, recreated or
+/// started), then `init`. A failed boot leaves the box stopped, so the next
+/// boot starts over.
 async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result<Sandbox> {
-    let builder = Builder::new(instance, config);
-    let nix = builder.ensure().await?;
-    builder.ensure_tools(config, &nix).await?;
     let disk = st.disk(instance);
     ensure_disk(&disk, config.disk_gib)?;
-    let m = mounts(config, &nix, &disk)?;
+    let m = mounts(config, &disk)?;
     let want = spec_of(&m);
     check_port(st.ip, config.proxy.port)?;
     let existing = handle(&st.msb_name).await?;
@@ -439,21 +467,15 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
 
 async fn create_sandbox(st: &BoxState, m: &Mounts, spec: &str) -> Result<Sandbox> {
     let mut b = Sandbox::builder(st.msb_name.clone())
-        .image(store::IMAGE)
+        .image(IMAGE)
         .user("0:0")
         .cpus(CPUS)
         .memory(MEMORY_MIB)
         .workdir("/")
         .label("bento.box", st.name.clone())
         .label("bento.spec", spec)
-        // the builder's daemon is reached through host.microsandbox.internal
-        .network(|n| {
-            n.policy(NetworkPolicy::from_profiles([
-                NetworkProfile::Public,
-                NetworkProfile::Host,
-            ]))
-        })
-        .volume("/nix", |v| v.bind(&m.nix).readonly())
+        // the internet and msb's DNS; never the host's own services
+        .network(|n| n.policy(NetworkPolicy::from_profiles([NetworkProfile::Public])))
         .volume(guest::DATA, |v| v.disk(&m.disk).fstype("ext4"));
     for (guest, host, _) in &m.files {
         b = b.volume(guest.clone(), |v| v.bind(host).readonly());
@@ -494,8 +516,34 @@ async fn initialized(sb: &Sandbox) -> bool {
     matches!(exec::script(sb, &check, &[], &[]).await, Ok(o) if o.code == 0)
 }
 
+/// The box's own nix (guest::BOOTSTRAP), with the tools flake's files
+/// written for it; its progress goes to stderr as it happens.
+async fn bootstrap(config: &Config, sb: &Sandbox) -> Result<()> {
+    sb.shell(format!("mkdir -p {}", guest::FLAKE_DIR)).await?;
+    for (name, content) in guest::FLAKE_FILES {
+        sb.fs()
+            .write(&format!("{}/{name}", guest::FLAKE_DIR), *content)
+            .await?;
+    }
+    let mut args = vec![guest::tools_hash()];
+    for (name, flake) in &config.tools {
+        args.extend([name.clone(), flake.clone()]);
+    }
+    let args: Vec<String> = args.iter().map(|a| util::sh_quote(a)).collect();
+    let script = format!(
+        "exec {} -c {} bash {}",
+        guest::IMAGE_BASH,
+        util::sh_quote(guest::BOOTSTRAP),
+        args.join(" ")
+    );
+    util::run_streamed(sb, "preparing the box's nix", script)
+        .await
+        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))
+}
+
 /// Everything bento does in a freshly booted box, before anything else runs.
 async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sandbox) -> Result<()> {
+    bootstrap(config, sb).await?;
     let home = &instance.user_home;
     let own = guest::own_env(config, &st.name, home);
     let env = guest::merge_env(&[&own, &config.env, &st.env]);
@@ -530,6 +578,7 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
         env: guest::merge_env(&[&own, &config.env]),
         env_files: config.env_files.clone(),
         proxy_port: config.proxy.port,
+        host_dns: util::host_dns(),
     });
     state::save(instance, st)?;
     Ok(())
@@ -559,6 +608,12 @@ fn warn_config(st: &BoxState, config: Option<&Config>) {
     if config_changed(st, config) {
         eprintln!(
             "bento: warning: box '{}': the global config changed since its boot; it applies at the next boot (`bento restart {}`)",
+            st.name, st.name
+        );
+    }
+    if dns_stale(st) {
+        eprintln!(
+            "bento: warning: box '{}': the host's DNS servers changed since its boot; names may not resolve in it until `bento restart {}`",
             st.name, st.name
         );
     }
@@ -695,6 +750,7 @@ pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
                 name,
                 state: "unknown",
                 config_changed: false,
+                dns_stale: false,
             }),
             Err(e) => {
                 eprintln!("bento: warning: {e:#}");
@@ -702,6 +758,7 @@ pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
                     name,
                     state: "unknown",
                     config_changed: false,
+                    dns_stale: false,
                 });
             }
         }
@@ -779,8 +836,8 @@ mod tests {
 
     #[test]
     fn mounts_never_include_a_writable_host_dir() {
-        // the spec's mounts: the store read-only, the disk image, read-only
-        // files and token files; nothing else from the host
+        // the spec's mounts: the disk image, read-only files and token
+        // files; nothing else from the host
         let d = std::env::temp_dir().join(format!("bento-mounts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cfgdir")).unwrap();
@@ -791,7 +848,7 @@ mod tests {
             d.display()
         );
         let c = config::parse(Some(&text), &inst).unwrap();
-        let m = mounts(&c, Path::new("/n"), Path::new("/d.img")).unwrap();
+        let m = mounts(&c, Path::new("/d.img")).unwrap();
         assert_eq!(m.files.len(), 1);
         assert!(m.files[0].2);
         assert_eq!(m.git.len(), 1);
@@ -801,7 +858,7 @@ mod tests {
             d.display()
         );
         let c = config::parse(Some(&text), &inst).unwrap();
-        let m = mounts(&c, Path::new("/n"), Path::new("/d.img")).unwrap();
+        let m = mounts(&c, Path::new("/d.img")).unwrap();
         assert_eq!(
             m.git,
             vec![(guest::git_mount(0), d.join("tok").canonicalize().unwrap())]
@@ -814,7 +871,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fail::code_of(
-                &mounts(&bad, Path::new("/n"), Path::new("/d"))
+                &mounts(&bad, Path::new("/d"))
                     .err()
                     .unwrap()
             ),
@@ -822,17 +879,12 @@ mod tests {
         );
         // the spec changes with the mounts
         let c2 = config::parse(Some("channels: {wok: {socket: /w}}"), &inst).unwrap();
-        let m2 = mounts(&c2, Path::new("/n"), Path::new("/d.img")).unwrap();
+        let m2 = mounts(&c2, Path::new("/d.img")).unwrap();
         assert_ne!(spec_of(&m), spec_of(&m2));
         // and with the proxy's port (published at create)
         let c3 = config::parse(Some("proxy: {port: 7081}"), &inst).unwrap();
-        let m3 = mounts(&c3, Path::new("/n"), Path::new("/d.img")).unwrap();
-        let m3b = mounts(
-            &config::Config::default(),
-            Path::new("/n"),
-            Path::new("/d.img"),
-        )
-        .unwrap();
+        let m3 = mounts(&c3, Path::new("/d.img")).unwrap();
+        let m3b = mounts(&config::Config::default(), Path::new("/d.img")).unwrap();
         assert_ne!(spec_of(&m3), spec_of(&m3b));
         let _ = std::fs::remove_dir_all(&d);
     }
