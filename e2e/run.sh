@@ -107,13 +107,11 @@ trap 'exit 130' INT TERM
 
 # --- the scratch instance's config ---------------------------------------
 REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes']['nixpkgs']['locked']['rev'])")
-mkdir -p "$H/ro" "$H/cpdir/sub"
+mkdir -p "$H/ro"
 echo ro-content >"$H/ro/file"
 echo copy-1 >"$H/copy.txt"
 echo keep-1 >"$H/keep.txt"
 printf 'secret-1\n' >"$H/secret"
-echo A >"$H/cpdir/a"
-echo B >"$H/cpdir/sub/b"
 GH_TOKEN_FILE=${E2E_GITHUB_TOKEN:-$HOME/.config/bento/secrets/github}
 GL_TOKEN_FILE=${E2E_GITLAB_TOKEN:-$HOME/.config/bento/secrets/gitlab}
 # a fake host with a fake token (always), one whose token file is missing (a
@@ -224,7 +222,6 @@ check "--version names contract 2" sh -c "'$B' --version | grep -q '(contract 2)
 expect_code "a bad name is 120" 120 bento create Bad_Name
 expect_code "t<digits> is 120" 120 bento create t12
 expect_code "no such box is 121" 121 bento exec p0-none -- true
-expect_code "cp with two box paths is 120" 120 bento cp a:/x b:/y
 
 section "create"
 expect_code "create p0-a" 0 bento create p0-a
@@ -266,7 +263,6 @@ check "HOME is the host's" test "$(out_of p0-a -- printenv HOME)" = "$HOME"
 mv "$H/secret" "$H/secret.away"
 expect_code "an unreadable env_files file: the command runs, the variable unset" 0 bx p0-a -- sh -c 'test -z "${E2E_SECRET+x}"'
 check "... with a warning" grep -q 'warning: env_files.E2E_SECRET: .*E2E_SECRET is not set' "$H/last.err"
-expect_code "... cp too" 0 bento cp p0-a:/etc/e2e-copy "$H/c-unreadable.txt"
 mv "$H/secret.away" "$H/secret"
 
 # the caller drops: SIGHUP reaches the command
@@ -509,20 +505,6 @@ check "after a restart: a cell that never used docker has no dockerd" sh -c "'$B
 expect_code "stop the box" 0 bento stop p0-a
 check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 bento start p0-a >/dev/null 2>&1
-
-section "cp"
-rm -rf "$H/out1" "$H/out2" "$H/c.txt" # a previous run's copies: cp into an existing dir nests
-expect_code "cp a dir in" 0 bento cp "$H/cpdir" p0-a:/workspace/
-check "... lands as /workspace/cpdir" test "$(out_of p0-a -- cat /workspace/cpdir/sub/b)" = B
-expect_code "cp a dir out to a new path" 0 bento cp p0-a:/workspace/cpdir "$H/out1"
-check "... its contents land there" test "$(cat "$H/out1/sub/b")" = B
-expect_code "cp a file out" 0 bento cp p0-a:/etc/e2e-copy "$H/c.txt"
-check "... exact" test "$(cat "$H/c.txt")" = copy-2
-bx p0-a -- sh -c 'mkdir -p /workspace/evil && ln -sfn /etc /workspace/evil/l && ln -sfn / /workspace/evil/root' >/dev/null 2>&1
-expect_code "cp out a dir with links" 0 bento cp p0-a:/workspace/evil "$H/out2"
-check "... links stay links, never followed" sh -c "test -L '$H/out2/l' && test -L '$H/out2/root' && test \$(ls -A '$H/out2' | wc -l) = 2"
-expect_code "cp of a missing source is 125" 125 bento cp p0-a:/no/such "$H/x"
-expect_code "cp into a missing parent is 125" 125 bento cp "$H/cpdir/a" p0-a:/no/such/dir/a
 
 section "git"
 cred() { # <host>: the box's credential helper's answer

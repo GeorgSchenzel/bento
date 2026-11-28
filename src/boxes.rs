@@ -63,7 +63,7 @@ fn load_box(instance: &Instance, name: &str) -> Result<BoxState> {
 /// stopped VM (attached to this process, without `init`), so callers check
 /// its status first. A box a concurrent `bento stop` stops after that check
 /// is booted that way by the next exec where the box's lock isn't held
-/// (`cell ls`, `cell ports`, and exec, enter and cp once `ensure_running`
+/// (`cell ls`, `cell ports`, and exec and enter once `ensure_running`
 /// has dropped it).
 async fn handle(msb_name: &str) -> Result<Option<Sandbox>> {
     match Sandbox::get(msb_name).await {
@@ -272,7 +272,7 @@ async fn running_handle(st: &BoxState) -> Result<Option<Sandbox>> {
     Ok(is_running(status).then_some(h))
 }
 
-/// A running box for exec, enter and cp: boots a stopped one through the
+/// A running box for exec and enter: boots a stopped one through the
 /// full start path unless `no_start` (then 122).
 pub async fn ensure_running(
     instance: &Instance,
@@ -617,12 +617,12 @@ async fn copy_in(
     guest_path: &str,
     env: &[(String, String)],
 ) -> Result<()> {
-    let dir = crate::cp::parent_of(guest_path);
-    let name = crate::cp::base_name(guest_path);
+    let dir = crate::copy::parent_of(guest_path);
+    let name = crate::copy::base_name(guest_path);
     let host = host.to_path_buf();
     let n = name.clone();
     exec::script_with_input(sb, guest::COPY_IN, &[&dir, &name], env, move |w| {
-        crate::cp::write_archive_following_top(&host, &n, w)
+        crate::copy::write_archive_following_top(&host, &n, w)
     })
     .await?
     .check(&format!("copying {guest_path} in"))

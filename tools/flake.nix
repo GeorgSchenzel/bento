@@ -52,7 +52,7 @@
               findutils
               gnugrep
               gnused
-              gnutar # cp and copy
+              gnutar # copy
               gzip
               procps
               util-linux # mount, findmnt, setsid for the boot script

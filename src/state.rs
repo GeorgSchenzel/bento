@@ -141,7 +141,7 @@ fn lock_file(instance: &Instance, name: &str) -> Result<File> {
 
 impl Lock {
     /// A box's lifecycle lock: create, start, stop, restart and rm hold it;
-    /// exec, enter and cp hold it while they make sure the box runs.
+    /// exec and enter hold it while they make sure the box runs.
     pub fn box_lock(instance: &Instance, name: &str) -> Result<Lock> {
         Self::take(instance, &format!("box-{name}"))
     }

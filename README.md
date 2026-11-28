@@ -5,8 +5,8 @@ Local [microsandbox](https://microsandbox.dev) VMs for coding agents: each
 docker), its own loopback address for its HTTP proxy, channels to host unix
 sockets and git credentials. A box holds **cells**: light
 sandboxes, one per stew, each with its own dir, network namespace and dockerd. No host dir is ever mounted
-read-write: files go in and out with `bento cp` or `bento exec`. bento knows
-nothing of repos or agents; agents are tools and config files (see the
+read-write: files go in and out with `bento exec` (`-i -- tar -x …` in,
+`-- tar -c …` out). bento knows nothing of repos or agents; agents are tools and config files (see the
 home-manager presets).
 
 The interface (commands, flags, exit codes, `--json`, the config and
@@ -32,7 +32,6 @@ bento cell rm <name> <cell> [--force]    its namespace, docker data, record and 
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
 bento cell ls <name> [--json]            never boots the box (a stopped one lists none)
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
-bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]                        a box's state, a changed config, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 bento claude|opencode <name> [--cell <cell>] [args…]   exec [--cell <cell>] -i -t -- <agent> …

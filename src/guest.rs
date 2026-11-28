@@ -383,21 +383,6 @@ mkdir -p -- "$1"
 rm -rf -- "$1/$2"
 tar -x --no-same-owner -C "$1" -f -"#;
 
-/// `bento cp` into the box: extract the archive into an existing dir.
-pub const EXTRACT: &str = r#"set -eu
-tar -x --no-same-owner -C "$1" -f -"#;
-
-/// What a guest path is: `dir`, `file` (anything else that exists, links
-/// included), `missing` (its parent is a dir) or `noparent`.
-pub const STAT: &str = r#"if [ -d "$1" ] && [ ! -L "$1" ]; then echo dir
-elif [ -e "$1" ] || [ -L "$1" ]; then echo file
-elif [ -d "$(dirname -- "$1")" ]; then echo missing
-else echo noparent; fi"#;
-
-/// Archive `$2` (a name in dir `$1`, or `.`) to stdout.
-pub const ARCHIVE: &str = r#"set -eu
-tar -c -C "$1" -f - -- "$2""#;
-
 /// Before HANGUP_ALL: stops the docker activator (no client starts a dockerd
 /// from here on), then every cell at once (bento-cell stop: its own processes
 /// get HUP, then its dockerd TERM, which stops its containers, those with
@@ -570,38 +555,10 @@ git: {github.com: /t1, gitlab.com: /t2}
         );
     }
 
-    fn sh(script: &str, args: &[&str]) -> std::process::Output {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", script, "sh"]).args(args);
-        cmd.output().unwrap()
-    }
-
-    #[test]
-    fn stat_script() {
-        let dir = std::env::temp_dir().join(format!("bento-stat-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("d")).unwrap();
-        std::fs::write(dir.join("f"), "").unwrap();
-        std::os::unix::fs::symlink("/nonexistent", dir.join("l")).unwrap_or(());
-        std::os::unix::fs::symlink(dir.join("d"), dir.join("ld")).unwrap_or(());
-        let st = |p: &str| {
-            String::from_utf8(sh(STAT, &[dir.join(p).to_str().unwrap()]).stdout)
-                .unwrap()
-                .trim()
-                .to_string()
-        };
-        assert_eq!(st("d"), "dir");
-        assert_eq!(st("f"), "file");
-        assert_eq!(st("l"), "file");
-        assert_eq!(st("ld"), "file");
-        assert_eq!(st("m"), "missing");
-        assert_eq!(st("m/x"), "noparent");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn helper_scripts_parse() {
         for s in [
-            COPY_IN, EXTRACT, STAT, ARCHIVE, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC,
+            COPY_IN, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC,
         ] {
             let out = std::process::Command::new("bash")
                 .args(["-n", "-c", s])

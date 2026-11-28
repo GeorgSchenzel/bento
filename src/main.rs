@@ -5,7 +5,7 @@
 mod boxes;
 mod cells;
 mod config;
-mod cp;
+mod copy;
 mod exec;
 mod fail;
 mod guest;
@@ -15,7 +15,6 @@ mod state;
 mod util;
 
 use std::io::IsTerminal as _;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -111,8 +110,6 @@ enum Command {
         #[command(subcommand)]
         action: CellAction,
     },
-    /// Copy a file or dir into or out of a box (`<name>:<path>` is the box side)
-    Cp { src: String, dest: String },
     /// Collect the garbage of a box's nix store (boots a stopped box)
     Gc { name: String },
     /// List this instance's boxes
@@ -313,10 +310,6 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
             agent(instance, &name, cell, "opencode", args).await
         }
         Command::Cell { action } => cell_cmd(instance, action).await,
-        Command::Cp { src, dest } => {
-            cp_cmd(instance, &src, &dest).await?;
-            Ok(0)
-        }
         Command::Gc { name } => {
             boxes::gc(instance, &name).await?;
             Ok(0)
@@ -568,98 +561,6 @@ fn agent_exec(
     (opts, argv)
 }
 
-async fn cp_cmd(instance: &Instance, src: &str, dest: &str) -> Result<()> {
-    use cp::Operand;
-    match (cp::parse_operand(src), cp::parse_operand(dest)) {
-        (Operand::Host(host), Operand::Box { name, path }) => {
-            copy_in(instance, &host, src, &name, &path).await
-        }
-        (Operand::Box { name, path }, Operand::Host(host)) => {
-            copy_out(instance, &name, &path, &host, dest).await
-        }
-        _ => Err(fail::usage(
-            "cp: exactly one side must be a box path (<name>:<path>)",
-        )),
-    }
-}
-
-fn check_guest_path(p: &str) -> Result<()> {
-    if !p.starts_with('/') {
-        return Err(fail::usage(format!("cp: box paths are absolute: {p}")));
-    }
-    Ok(())
-}
-
-async fn guest_kind(
-    sb: &microsandbox::sandbox::Sandbox,
-    env: &[(String, String)],
-    path: &str,
-) -> Result<cp::Kind> {
-    let out = exec::script(sb, guest::STAT, &[path], env)
-        .await?
-        .check("cp")?;
-    cp::parse_kind(&String::from_utf8_lossy(&out.stdout))
-}
-
-async fn copy_in(
-    instance: &Instance,
-    host: &std::path::Path,
-    src_arg: &str,
-    name: &str,
-    guest_dest: &str,
-) -> Result<()> {
-    check_guest_path(guest_dest)?;
-    let kind = cp::host_kind(host);
-    if matches!(kind, cp::Kind::Missing | cp::Kind::NoParent) {
-        return Err(fail::fail(
-            fail::OTHER,
-            format!("{}: no such file or directory", host.display()),
-        ));
-    }
-    let (sb, st, _) = boxes::ensure_running(instance, name, false).await?;
-    let env = command_env(&st, &[], &[], false)?;
-    let dest_kind = guest_kind(&sb, &env, guest_dest).await?;
-    let place = cp::place(src_arg, kind, guest_dest, dest_kind)?;
-    let host = host.to_path_buf();
-    let top = place.name.clone();
-    exec::script_with_input(&sb, guest::EXTRACT, &[&place.dir], &env, move |w| {
-        cp::write_archive(&host, top.as_deref(), w)
-    })
-    .await?
-    .check("cp")
-    .map_err(|e| fail::fail(fail::OTHER, format!("{e:#}")))?;
-    Ok(())
-}
-
-async fn copy_out(
-    instance: &Instance,
-    name: &str,
-    guest_src: &str,
-    host: &std::path::Path,
-    dest_arg: &str,
-) -> Result<()> {
-    check_guest_path(guest_src)?;
-    let (sb, st, _) = boxes::ensure_running(instance, name, false).await?;
-    let env = command_env(&st, &[], &[], false)?;
-    let src_kind = guest_kind(&sb, &env, guest_src).await?;
-    let place = cp::place(guest_src, src_kind, dest_arg, cp::host_kind(host))?;
-    let (adir, aname) = cp::archive_root(guest_src);
-    let dest_dir = PathBuf::from(&place.dir);
-    let top = aname.clone();
-    let (code, err) =
-        exec::script_with_output(&sb, guest::ARCHIVE, &[&adir, &aname], &env, move |r| {
-            cp::unpack(r, &top, &dest_dir, place.name.as_deref())
-        })
-        .await?;
-    if code != 0 {
-        return Err(fail::fail(
-            fail::OTHER,
-            format!("cp: {}", String::from_utf8_lossy(&err).trim()),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,7 +621,6 @@ mod tests {
         assert!(p(&["create", "b", "-e", "A=1", "-e", "B=2", "--json"]).is_ok());
         assert!(p(&["rm", "b", "--force"]).is_ok());
         assert!(p(&["restart", "b", "--json"]).is_ok());
-        assert!(p(&["cp", "a:/x", "./y"]).is_ok());
         assert!(p(&["gc", "b"]).is_ok());
         match p(&["claude", "b", "--resume", "-p", "x"]).unwrap().command {
             Command::Claude { cell, args, .. } => {

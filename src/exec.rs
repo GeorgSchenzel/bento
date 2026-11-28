@@ -1,5 +1,5 @@
 //! Running things in a box: bento's own scripts (collected, or streaming an
-//! archive in or out) and the caller's commands (`exec`, `enter`), byte-exact,
+//! archive in) and the caller's commands (`exec`, `enter`), byte-exact,
 //! with stdin, a pty, signals and exit codes as contracts.md says.
 
 use std::io::{Read, Write};
@@ -68,31 +68,6 @@ impl Write for ChanWriter {
     }
 }
 
-/// A Read fed by an async sender.
-struct ChanReader {
-    rx: mpsc::Receiver<Vec<u8>>,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl Read for ChanReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        while self.pos >= self.buf.len() {
-            match self.rx.blocking_recv() {
-                Some(chunk) => {
-                    self.buf = chunk;
-                    self.pos = 0;
-                }
-                None => return Ok(0),
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.pos);
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
 /// Run a script with stdin fed by `produce` (on a blocking thread).
 pub async fn script_with_input<F>(
     sb: &Sandbox,
@@ -149,65 +124,6 @@ where
         stdout,
         stderr,
     })
-}
-
-/// Run a script whose stdout `consume` reads (on a blocking thread).
-/// Returns the exit code and stderr.
-pub async fn script_with_output<F>(
-    sb: &Sandbox,
-    script: &str,
-    args: &[&str],
-    env: &[(String, String)],
-    consume: F,
-) -> Result<(i32, Vec<u8>)>
-where
-    F: FnOnce(&mut dyn Read) -> Result<()> + Send + 'static,
-{
-    let mut argv = vec!["-c".to_string(), script.to_string(), "bash".to_string()];
-    argv.extend(args.iter().map(|a| a.to_string()));
-    let env = env.to_vec();
-    let mut handle = sb
-        .exec_stream_with(BASH, move |o| o.args(argv).envs(env).cwd("/"))
-        .await
-        .context("running a script in the box")?;
-    let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
-    let consumer = tokio::task::spawn_blocking(move || {
-        let mut r = ChanReader {
-            rx,
-            buf: vec![],
-            pos: 0,
-        };
-        let res = consume(&mut r);
-        // drain, so the box side never blocks on a reader that gave up
-        let mut sink = [0u8; 8192];
-        while r.read(&mut sink).is_ok_and(|n| n > 0) {}
-        res
-    });
-    let mut err = vec![];
-    let mut code = None;
-    while let Some(ev) = handle.recv().await {
-        match ev {
-            ExecEvent::Stdout(b) => {
-                if tx.send(b.to_vec()).await.is_err() {
-                    break;
-                }
-            }
-            ExecEvent::Stderr(b) => err.extend_from_slice(&b),
-            ExecEvent::Exited { code: c } => {
-                code = Some(c);
-                break;
-            }
-            ExecEvent::Failed(f) => bail!("{}", f.message),
-            _ => {}
-        }
-    }
-    drop(tx);
-    let consumed = consumer.await.context("archive thread")?;
-    let code = code.ok_or_else(|| anyhow!("lost the connection to the box"))?;
-    if code == 0 {
-        consumed?;
-    }
-    Ok((code, err))
 }
 
 /// A caller's command.
@@ -457,10 +373,10 @@ mod tests {
     }
 
     #[test]
-    fn chan_reader_and_writer() {
+    fn chan_writer() {
         let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         rt.block_on(async {
-            let (tx, rx) = mpsc::channel(2);
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
             let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
             let expect = data.clone();
             let w = tokio::task::spawn_blocking(move || {
@@ -468,13 +384,10 @@ mod tests {
                 w.write_all(&data).unwrap();
             });
             let r = tokio::task::spawn_blocking(move || {
-                let mut r = ChanReader {
-                    rx,
-                    buf: vec![],
-                    pos: 0,
-                };
                 let mut got = vec![];
-                r.read_to_end(&mut got).unwrap();
+                while let Some(chunk) = rx.blocking_recv() {
+                    got.extend(chunk);
+                }
                 got
             });
             w.await.unwrap();
