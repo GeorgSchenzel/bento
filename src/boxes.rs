@@ -58,8 +58,13 @@ fn load_box(instance: &Instance, name: &str) -> Result<BoxState> {
     state::load(instance, name)?.ok_or_else(|| fail::no_box(name))
 }
 
-/// The box's msb sandbox, looked up (never started; but an exec on it starts
-/// a stopped one, so callers check its status first).
+/// The box's msb sandbox, looked up (never started). msb 0.8.3 has no
+/// connect-only exec: every exec, shell or fs call on a `Sandbox` starts a
+/// stopped VM (attached to this process, without `init`), so callers check
+/// its status first. A box a concurrent `bento stop` stops after that check
+/// is booted that way by the next exec where the box's lock isn't held
+/// (`cell ls`, `cell ports`, and exec, enter and cp once `ensure_running`
+/// has dropped it).
 async fn handle(msb_name: &str) -> Result<Option<Sandbox>> {
     match Sandbox::get(msb_name).await {
         Ok(h) => Ok(Some(h)),
