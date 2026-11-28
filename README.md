@@ -53,6 +53,13 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   a tool removed from the config loses its root at the next boot. Nothing is
   collected by itself: `bento gc` frees what no root holds. A recreate keeps
   the store; `rm` deletes it.
+- **Upgrading from the builder** (bento before the boxes owned their nix):
+  `$BENTO_HOME/store` (`BENTO_HOME` defaults to `~/.local/share/bento`) and
+  the msb sandbox `<prefix>_builder` are no longer used; remove them by hand (`chmod -R u+w "$BENTO_HOME/store" && rm -rf
+  "$BENTO_HOME/store"`; `MSB_HOME=$BENTO_HOME/msb msb rm --force
+  <prefix>_builder`, with the `msb` of bento's `MSB_PATH`).
+  `instance.nix_port` is no longer a key: delete it from the config, which
+  fails on it otherwise.
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
   mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and

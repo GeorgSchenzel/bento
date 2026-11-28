@@ -284,7 +284,7 @@ pub async fn ensure_running(
 }
 
 /// `ensure_running`, keeping the box's lock: for the cell commands, which
-/// change the box while it must stay up and record its cells.
+/// change the box's cells while it must stay up.
 pub async fn ensure_running_locked(
     instance: &Instance,
     name: &str,
