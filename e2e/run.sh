@@ -562,6 +562,11 @@ else
   skip "GitLab clone and push (E2E_GITLAB_REPO and $GL_TOKEN_FILE)"
 fi
 
+section "gc"
+expect_code "gc" 0 bento gc p0-a
+check "... nix says what it freed" grep -q 'freed' "$H/last.err"
+check "... the tools stay" sh -c "'$B' exec p0-a -- hello </dev/null | grep -q 'Hello, world'"
+
 section "rm"
 expect_code "rm" 0 bento rm p0-b
 check "... the box and its disk are gone" sh -c "! '$B' ls --json | grep -q p0-b && test ! -e '$BH/boxes/p0-b'"

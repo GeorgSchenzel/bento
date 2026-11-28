@@ -296,8 +296,9 @@ pub fn tools_hash() -> String {
 /// own `/nix` at the first boot and bound over `/nix` (with the image's
 /// mount: its profile has none, and the tools are in the store it binds);
 /// nix-daemon serves it; the tools flake and each config tool whose ref
-/// changed are built in it, each with its GC root. The store outlives
-/// recreates (the rootfs is the image again).
+/// changed are built in it, each with its GC root (a tool no longer in the
+/// config loses its root). The store outlives recreates (the rootfs is the
+/// image again). Nothing collects garbage by itself: `bento gc` (GC).
 pub const BOOTSTRAP: &str = r#"set -eu
 export PATH=/nix/var/nix/profiles/default/bin
 export NIX_SSL_CERT_FILE=/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt
@@ -348,9 +349,11 @@ if [ "$(cat /nix/var/bento/tools.hash 2>/dev/null)" != "$1" ] || [ ! -e $T ]; th
   echo "$1" >/nix/var/bento/tools.hash
 fi
 shift
+keep=" "
 while [ $# -ge 2 ]; do
   name=$1 ref=$2
   shift 2
+  keep="$keep$name "
   [ "$(cat /nix/var/bento/extra/$name.ref 2>/dev/null)" = "$ref" ] && [ -e $X/$name ] && continue
   echo "bento: building tool $name ($ref)" >&2
   rm -rf /homeless-shelter
@@ -358,7 +361,20 @@ while [ $# -ge 2 ]; do
     fail "building tool $name ($ref) failed" "$S/tool-$name.log"
   printf %s "$ref" >/nix/var/bento/extra/$name.ref
 done
+# a tool no longer in the config: its GC root goes (`bento gc` frees its closure)
+for f in $X/* /nix/var/bento/extra/*.ref; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  name=${f##*/}
+  name=${name%.ref}
+  case $keep in *" $name "*) ;; *) rm -f "$f" ;; esac
+done
 "#;
+
+/// `bento gc`: collects the garbage of the box's store (everything no GC root
+/// holds: older tools, tools no longer in the config, what was built or
+/// fetched by hand); nix says what it freed.
+pub const GC: &str = r#"export NIX_REMOTE=unix:///nix/var/nix/daemon-socket/socket
+exec /nix/var/nix/profiles/default/bin/nix-collect-garbage"#;
 
 /// Copies a `copy` entry in: replaces the guest path with the archive's
 /// single top-level entry (named `$2` in it), extracted into `$1`.
@@ -589,7 +605,7 @@ git: {github.com: /t1, gitlab.com: /t2}
     #[test]
     fn helper_scripts_parse() {
         for s in [
-            COPY_IN, EXTRACT, STAT, ARCHIVE, STOP_CELLS, HANGUP_ALL, BOOTSTRAP,
+            COPY_IN, EXTRACT, STAT, ARCHIVE, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC,
         ] {
             let out = std::process::Command::new("bash")
                 .args(["-n", "-c", s])

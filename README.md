@@ -34,6 +34,7 @@ bento cell ls <name> [--json]            never boots the box (a stopped one list
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]                        a box's state, a changed config, stale DNS
+bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 bento claude|opencode <name> [--cell <cell>] [args…]   exec [--cell <cell>] -i -t -- <agent> …
 ```
 
@@ -48,8 +49,10 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   `nix-daemon` for it. Every boot builds what changed in the box: the embedded
   tools (`tools/flake.nix`, what bento itself needs in a box; the first boot
   downloads about 1 GB, the store starts at about 3 GB) and each config tool
-  (`tools:`, refs the box can fetch, never a host path), each with its GC root.
-  A recreate keeps the store; `rm` deletes it.
+  (`tools:`, refs the box can fetch, never a host path), each with its GC root;
+  a tool removed from the config loses its root at the next boot. Nothing is
+  collected by itself: `bento gc` frees what no root holds. A recreate keeps
+  the store; `rm` deletes it.
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
   mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and

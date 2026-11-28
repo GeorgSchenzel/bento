@@ -116,6 +116,8 @@ enum Command {
     },
     /// Copy a file or dir into or out of a box (`<name>:<path>` is the box side)
     Cp { src: String, dest: String },
+    /// Collect the garbage of a box's nix store (boots a stopped box)
+    Gc { name: String },
     /// List this instance's boxes
     Ls {
         #[arg(long)]
@@ -318,6 +320,10 @@ async fn run(instance: &Instance, command: Command) -> Result<u8> {
         Command::Cell { action } => cell_cmd(instance, action).await,
         Command::Cp { src, dest } => {
             cp_cmd(instance, &src, &dest).await?;
+            Ok(0)
+        }
+        Command::Gc { name } => {
+            boxes::gc(instance, &name).await?;
             Ok(0)
         }
         Command::Ls { json } => {
@@ -728,6 +734,7 @@ mod tests {
         assert!(p(&["rm", "b", "--force"]).is_ok());
         assert!(p(&["restart", "b", "--json"]).is_ok());
         assert!(p(&["cp", "a:/x", "./y"]).is_ok());
+        assert!(p(&["gc", "b"]).is_ok());
         match p(&["claude", "b", "--resume", "-p", "x"]).unwrap().command {
             Command::Claude { cell, args, .. } => {
                 assert_eq!(cell, None);

@@ -775,6 +775,17 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
+// --------------------------------------------------------------------- gc
+
+/// `gc`: collects the garbage of the box's nix store, nix's output streamed
+/// (its last line says what it freed). Boots a stopped box, as exec does.
+pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
+    let (sb, _, _) = ensure_running(instance, name, false).await?;
+    util::run_streamed(&sb, "collecting the store's garbage", guest::GC.to_string())
+        .await
+        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))
+}
+
 // --------------------------------------------------------------------- ls
 
 pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
