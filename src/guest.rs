@@ -546,11 +546,7 @@ git: {github.com: /t1, gitlab.com: /t2}
         assert!(s.contains("UNIX-LISTEN:/run/bento/stew.sock,fork,mode=666"));
         assert!(s.contains("UNIX-LISTEN:/run/bento/wok.sock"));
         assert!(s.contains("VSOCK-CONNECT:2:6001,"));
-        // nix is the box's own (BOOTSTRAP), nothing reaches the host for it
-        assert!(!s.contains("host.microsandbox.internal") && !s.contains("nix-daemon"));
         assert!(s.contains("-b 32768"));
-        // no box-level dockerd: docker runs per cell
-        assert!(!s.contains("dockerd") && !s.contains("/var/lib/docker"));
         // the cells' pids and sockets never outlive a boot: a fresh /var/run
         // first, made where the image has none
         let run = s

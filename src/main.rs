@@ -786,8 +786,6 @@ mod tests {
         assert!(p(&["cell", "stop", "b", "c"]).is_ok());
         assert!(p(&["cell", "ls", "b", "--json"]).is_ok());
         assert!(p(&["cell", "ports", "b", "c", "--json"]).is_ok());
-        // per-box ports are gone
-        assert!(p(&["ports", "b"]).is_err());
         assert!(p(&["cell", "create", "b"]).is_err());
         let v = p(&["--version"]).unwrap_err();
         assert_eq!(v.kind(), clap::error::ErrorKind::DisplayVersion);

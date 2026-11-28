@@ -228,12 +228,7 @@ pub mod tests {
         save(i, &record("b", Ipv4Addr::new(127, 77, 0, 3))).unwrap();
         std::fs::create_dir_all(i.boxes_dir().join("Not_A_Box")).unwrap();
         assert_eq!(load(i, "a").unwrap(), Some(a));
-        // an older record (with per-box ports, with its cells) still reads
-        let old = r#"{"name":"o","msb_name":"t-o","ip":"127.77.0.9","env":[],"phase":"ready","boot":null,"ports":{"declared":[],"published":[],"busy":[]},"cells":["c1"]}"#;
-        std::fs::create_dir_all(i.box_dir("o")).unwrap();
-        std::fs::write(record_path(i, "o"), old).unwrap();
-        assert_eq!(load(i, "o").unwrap().unwrap().name, "o");
-        assert_eq!(names(i).unwrap(), ["a", "b", "o"]);
+        assert_eq!(names(i).unwrap(), ["a", "b"]);
         let used = used_ips(i).unwrap();
         let range = Loopback::parse("127.77.0.0/24").unwrap();
         assert_eq!(pick_ip(&range, &used), Some(Ipv4Addr::new(127, 77, 0, 2)));

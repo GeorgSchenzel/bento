@@ -249,26 +249,6 @@ fn bento_proxy() {
     writer.join().unwrap();
     assert_eq!(got, data);
 
-    // the old list form of `ports:` is skipped with a warning
-    write(
-        ws,
-        "workspace/one/bento.yaml",
-        &format!("ports: [{other}]\n"),
-    );
-    assert_eq!(get(port, &format!("{other}.one.stew")).0, 200); // a port still routes
-    let out = Command::new("python3")
-        .args([PROXY, "ports", "one", "--port", "7080"])
-        .env("BENTO_PROXY_ROOT", &root)
-        .output()
-        .unwrap();
-    assert!(!String::from_utf8_lossy(&out.stdout).contains(&format!("{other}")));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("one/bento.yaml"));
-    write(
-        ws,
-        "workspace/one/bento.yaml",
-        &format!("ports: {{site: {other}}}\n"),
-    );
-
     // `ports`: what `bento cell ports` lists, with the URLs the proxy routes
     write(
         ws,

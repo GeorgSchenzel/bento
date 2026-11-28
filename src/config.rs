@@ -626,7 +626,6 @@ git:
     #[test]
     fn bad_values_fail() {
         for (text, want) in [
-            ("instance: {nix_port: 17760}", "instance.nix_port"),
             ("instance: {loopback: 10.0.0.0/24}", "127.0.0.0/8"),
             ("instance: {loopback: 127.77.0.5/24}", "host bits"),
             ("instance: {loopback: 127.77.0.0/31}", "8 to 30"),

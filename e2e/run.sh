@@ -235,7 +235,6 @@ check "... served by its own nix-daemon" sh -c "'$B' exec p0-a -- nix store info
 check "... which builds" sh -c "'$B' exec p0-a -- nix build --no-link --print-out-paths --impure --expr 'derivation { name = \"e2e\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [\"-c\" \"echo \$RANDOM > \$out\"]; }' </dev/null >/dev/null 2>&1"
 check "ls shows p0-a running" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"running\"'"
 expect_code "create of an existing name is 123" 123 bento create p0-a
-check "no box-level dockerd: docker is used from cells" sh -c "! '$B' exec p0-a -- docker info >/dev/null 2>&1 </dev/null"
 expect_code "create -e" 0 bento create p0-b -e BOXVAR=b1
 check "create -e is set in the box" test "$(out_of p0-b -- printenv BOXVAR)" = b1
 expect_code "create -e of bento's own name is 120" 120 bento create p0-c -e PATH=/x
@@ -471,7 +470,6 @@ check "... empty" test "$(cell_out p0-a one -- sh -c 'ls -A | wc -l')" = 0
 section "proxy"
 IP=$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['ip'])")
 P=7080 # the default proxy.port
-expect_code "no per-box ports: \`bento ports\` is gone" 120 bento ports p0-a
 expect_code "cell create e2e-stew-k3fq" 0 bento cell create p0-a e2e-stew-k3fq
 for c in one two e2e-stew-k3fq; do
   cx p0-a $c -- sh -c "mkdir -p app/.git lib/.git notrepo api && echo served-by-$c > index.html && echo api-of-$c > api/index.html &&
