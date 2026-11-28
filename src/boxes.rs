@@ -475,9 +475,9 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
         }
     };
     if let Err(e) = init(instance, config, st, &sb).await {
-        if let Ok(Some(h)) = handle(&st.msb_name).await {
-            let _ = h.stop().await;
-        }
+        // the cells may be up already (a `copy` entry failed): they stop as
+        // at any halt, their dockerds stopping their containers
+        let _ = halt(st, Some(&sb)).await;
         return Err(e);
     }
     Ok(sb)
