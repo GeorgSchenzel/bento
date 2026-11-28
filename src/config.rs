@@ -200,9 +200,8 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
 }
 
 impl Config {
-    /// What a box's boot depends on: a change shows as `config_changed` and
-    /// recreates a stopped box at its next boot. `disk_gib` only applies to
-    /// new boxes.
+    /// What a box's boot applies: a change shows as `config_changed` until
+    /// its next boot. `disk_gib` only applies to new boxes.
     pub fn boot_hash(&self) -> String {
         let mut c = self.clone();
         c.disk_gib = 0;

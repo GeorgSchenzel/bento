@@ -11,7 +11,7 @@
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
-#   bento-cell ports <cell>           its declared ports (bento-proxy ports)
+#   bento-cell ports <cell> <port>    its declared ports and their URLs (bento-proxy ports)
 #
 # Exit codes: 3 no such cell, 4 it exists, 5 busy, 1 anything else.
 #
@@ -20,7 +20,8 @@
 # /var/run/netns/<cell> with a veth pair to the box's namespace (a /30 from
 # 10.200/16 by the cell's index; interface names come from the index, never
 # from the name), NAT out through eth0, and its docker socket
-# /var/run/cells/<cell>/docker.sock (bento-dockerd). /var/run is a tmpfs made
+# /var/run/cells/<cell>/docker.sock (bento-dockerd, one for every cell of the
+# box, told of new and removed cells by SIGHUP). /var/run is a tmpfs made
 # at each boot (guest.rs), so namespaces, sockets and pids never outlive one.
 set -euo pipefail
 export PATH=/nix/var/nix/gcroots/bento/tools/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin
@@ -137,6 +138,13 @@ proxy() {
   die "the proxy doesn't listen on $1 (see $RUN/proxy.log)"
 }
 
+# bento-dockerd: listens on every cell's docker socket.
+activator() {
+  alive "$RUN/dockerd.pid" && return 0
+  setsid bento-dockerd </dev/null >>"$RUN/dockerd.log" 2>&1 9>&- &
+  echo $! >"$RUN/dockerd.pid"
+}
+
 up() {
   local c=$1 n h i
   n=$(cat "$CELLS/$c/index")
@@ -153,14 +161,14 @@ up() {
   ip -n "$c" addr replace "10.200.$n.2/30" dev eth0
   ip -n "$c" link set eth0 up
   ip -n "$c" route replace default via "10.200.$n.1"
-  if ! alive "$RUN/$c/activator.pid"; then
-    rm -f "$RUN/$c/docker.sock"
-    setsid -f bento-dockerd "$c" </dev/null >>"$RUN/$c/dockerd.log" 2>&1 9>&-
+  if [ ! -S "$RUN/$c/docker.sock" ] || ! alive "$RUN/dockerd.pid"; then
+    activator
+    kill -HUP "$(cat "$RUN/dockerd.pid")"
     for ((i = 0; i < 100; i++)); do
       [ -S "$RUN/$c/docker.sock" ] && return 0
       sleep 0.05
     done
-    die "cell $c: its docker socket didn't appear (see $RUN/$c/dockerd.log)"
+    die "cell $c: its docker socket didn't appear (see $RUN/dockerd.log)"
   fi
 }
 
@@ -228,16 +236,9 @@ stop() {
 
 # Everything of a cell, its record first (a cell half removed is no cell).
 remove() {
-  local c=$1 n="" i m
+  local c=$1 n="" m
   n=$(cat "$CELLS/$c/index" 2>/dev/null || true)
   stop "$c"
-  if alive "$RUN/$c/activator.pid"; then
-    kill -TERM "$(cat "$RUN/$c/activator.pid")" 2>/dev/null || true
-    for ((i = 0; i < 50; i++)); do
-      alive "$RUN/$c/activator.pid" || break
-      sleep 0.1
-    done
-  fi
   rm -f "$CELLS/$c/index"
   # mounts its dockerd left behind (overlays, containers' namespaces)
   { findmnt -rn -o TARGET | grep -E "^($CELLS/$c|$RUN/$c)(/|\$)" | sort -r || true; } |
@@ -248,6 +249,8 @@ remove() {
     find "/sys/fs/cgroup/cell-$c" -depth -type d -exec rmdir {} + 2>/dev/null || true
   fi
   rm -rf "${RUN:?}/$c" "${CELLS:?}/$c" "${WS:?}/$c"
+  # its socket goes from bento-dockerd
+  if alive "$RUN/dockerd.pid"; then kill -HUP "$(cat "$RUN/dockerd.pid")" || true; fi
 }
 
 cmd=${1:-}
@@ -259,6 +262,7 @@ case $cmd in
     nat
     resolver
     proxy "$1"
+    activator
     # a cell that doesn't come up doesn't fail the boot: its next exec tries
     # again and says why
     for c in $(names); do
@@ -296,7 +300,7 @@ case $cmd in
     ;;
   env)
     need "${1:-}"
-    if ! { [ -e "$NETNS/$1" ] && alive "$RUN/$1/activator.pid"; }; then
+    if ! { [ -e "$NETNS/$1" ] && [ -S "$RUN/$1/docker.sock" ] && alive "$RUN/dockerd.pid"; }; then
       lock
       need "$1"
       up "$1"
@@ -331,7 +335,7 @@ case $cmd in
     ;;
   ports)
     need "${1:-}"
-    exec bento-proxy ports "$1"
+    exec bento-proxy ports "$1" --port "${2:?usage: bento-cell ports <cell> <proxy port>}"
     ;;
   *)
     die "usage: bento-cell boot|create|up|env|stop|rm|ls|ports …"

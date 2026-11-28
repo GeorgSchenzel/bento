@@ -163,7 +163,6 @@ pub async fn create(
             env,
             phase: Phase::Creating,
             boot: None,
-            cells: Default::default(),
         };
         let lock = Lock::box_lock(instance, name)?;
         state::save(instance, &st)?;
@@ -327,15 +326,17 @@ pub async fn if_running(instance: &Instance, name: &str) -> Result<(BoxState, Op
 pub enum Plan {
     /// None yet (a new box, or one whose sandbox is gone).
     Create,
-    /// The spec or the global config changed: a new sandbox, same disk.
+    /// The spec changed (what msb sets up: the image, mounts, channels, the
+    /// published port): a new sandbox, same disk. The rest of the config
+    /// applies at each boot or exec and never recreates a box.
     Recreate,
     Start,
 }
 
-pub fn plan(existing_spec: Option<Option<&str>>, want_spec: &str, config_changed: bool) -> Plan {
+pub fn plan(existing_spec: Option<Option<&str>>, want_spec: &str) -> Plan {
     match existing_spec {
         None => Plan::Create,
-        Some(label) if label != Some(want_spec) || config_changed => Plan::Recreate,
+        Some(label) if label != Some(want_spec) => Plan::Recreate,
         Some(_) => Plan::Start,
     }
 }
@@ -444,8 +445,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
         Some(h) => Some(util::label(h, "bento.spec").await),
         None => None,
     };
-    let changed = st.boot.is_some() && config_changed(st, Some(config));
-    let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want, changed) {
+    let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want) {
         Plan::Start => Sandbox::start_detached(&st.msb_name)
             .await
             .with_context(|| format!("starting box '{}'", st.name))?,
@@ -453,7 +453,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
             if let Some(h) = existing {
                 if p == Plan::Recreate {
                     eprintln!(
-                        "bento: box '{}': recreating (the config changed; the data disk stays)",
+                        "bento: box '{}': recreating (its spec changed; the data disk stays)",
                         st.name
                     );
                 }
@@ -747,7 +747,6 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                         env: vec![],
                         phase: Phase::Ready,
                         boot: None,
-                        cells: Default::default(),
                     });
                     halt(&fake, sb.as_ref()).await
                 };
@@ -800,11 +799,10 @@ mod tests {
 
     #[test]
     fn boot_plans() {
-        assert_eq!(plan(None, "s", false), Plan::Create);
-        assert_eq!(plan(Some(Some("s")), "s", false), Plan::Start);
-        assert_eq!(plan(Some(Some("old")), "s", false), Plan::Recreate);
-        assert_eq!(plan(Some(None), "s", false), Plan::Recreate);
-        assert_eq!(plan(Some(Some("s")), "s", true), Plan::Recreate);
+        assert_eq!(plan(None, "s"), Plan::Create);
+        assert_eq!(plan(Some(Some("s")), "s"), Plan::Start);
+        assert_eq!(plan(Some(Some("old")), "s"), Plan::Recreate);
+        assert_eq!(plan(Some(None), "s"), Plan::Recreate);
     }
 
     #[test]

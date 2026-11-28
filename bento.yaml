@@ -1,2 +1,3 @@
-# bento.yaml: guest ports this repo serves (published at the box's next boot)
-ports: []
+# bento.yaml: this repo's ports by alias (web: 8080), reached through the
+# box's proxy at http://<alias>.<cell>.stew:<proxy port>/; read at each request
+ports: {}

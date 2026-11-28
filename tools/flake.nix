@@ -45,7 +45,7 @@
             paths = with pkgs; [
               bento-run
               bento-cell # cells: namespaces, NAT, the resolver
-              bento-dockerd # a cell's docker socket, dockerd on first use
+              bento-dockerd # the cells' docker sockets, a dockerd on first use
               bento-proxy # the box's HTTP proxy to its cells
               bashInteractive # bento's scripts and `enter`
               coreutils

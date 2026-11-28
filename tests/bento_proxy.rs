@@ -1,8 +1,8 @@
 //! tools/bento-proxy.py, run on the host with python3 (and pyyaml, from the
 //! dev shell) against a fake box under a temp dir (BENTO_PROXY_ROOT: no
-//! namespaces, every cell dials the host's 127.0.0.1): routing by name, short
-//! cell names, aliases read at request time, the 404/409/502 answers, bytes
-//! both ways after an upgrade, and `ports`. Skipped without python3 and yaml.
+//! namespaces, every cell dials the host's 127.0.0.1): routing by name (cell
+//! names whole), aliases read at request time, the 404/409/502 answers, bytes
+//! both ways after an upgrade, and `ports` with its URLs. Skipped without python3 and yaml.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -137,7 +137,7 @@ fn bento_proxy() {
     write(
         ws,
         "workspace/one/bento.yaml",
-        &format!("ports: [{other}]\n"),
+        &format!("ports: {{site: {other}}}\n"),
     );
     write(ws, "workspace/one/app/.git/HEAD", "");
     write(
@@ -190,15 +190,13 @@ fn bento_proxy() {
         get(port, &format!("web.one.stew:{port}")),
         (200, "served-by-web".into())
     );
-    // the short form: the part after the last '-', when unique
-    assert_eq!(get(port, &format!("web.z4n4.stew")).0, 404); // no alias there
+    // cell names are used whole
     assert_eq!(
-        get(port, &format!("{web}.z4n4.stew")),
+        get(port, &format!("{web}.stews-in-one-sandbox-z4n4.stew")),
         (200, "served-by-web".into())
     );
-    let (code, body) = get(port, &format!("{web}.dup.stew"));
-    assert_eq!(code, 404);
-    assert!(body.contains("x-dup") && body.contains("y-dup"), "{body}");
+    assert_eq!(get(port, &format!("{web}.z4n4.stew")).0, 404);
+    assert_eq!(get(port, &format!("{web}.dup.stew")).0, 404);
     // an alias in two repos: refused, naming both; `<alias>.<repo>` picks one
     let (code, body) = get(port, "api.one.stew");
     assert_eq!(code, 409);
@@ -251,9 +249,34 @@ fn bento_proxy() {
     writer.join().unwrap();
     assert_eq!(got, data);
 
-    // `ports`: what `bento cell ports` lists
+    // the old list form of `ports:` is skipped with a warning
+    write(
+        ws,
+        "workspace/one/bento.yaml",
+        &format!("ports: [{other}]\n"),
+    );
+    assert_eq!(get(port, &format!("{other}.one.stew")).0, 200); // a port still routes
     let out = Command::new("python3")
-        .args([PROXY, "ports", "one"])
+        .args([PROXY, "ports", "one", "--port", "7080"])
+        .env("BENTO_PROXY_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&format!("{other}")));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("one/bento.yaml"));
+    write(
+        ws,
+        "workspace/one/bento.yaml",
+        &format!("ports: {{site: {other}}}\n"),
+    );
+
+    // `ports`: what `bento cell ports` lists, with the URLs the proxy routes
+    write(
+        ws,
+        "workspace/one/lib/bento.yaml",
+        &format!("ports: {{api: {other}}}\n"),
+    );
+    let out = Command::new("python3")
+        .args([PROXY, "ports", "one", "--port", "7080"])
         .env("BENTO_PROXY_ROOT", &root)
         .output()
         .unwrap();
@@ -265,11 +288,24 @@ fn bento_proxy() {
     assert_eq!(
         lines,
         vec![
-            serde_json::json!({"alias": null, "port": other, "repo": "root"}),
-            serde_json::json!({"alias": "web", "port": web, "repo": "app"}),
-            serde_json::json!({"alias": "api", "port": api, "repo": "app"}),
+            serde_json::json!({"alias": "site", "port": other, "repo": "root", "url": "http://site.one.stew:7080/"}),
+            serde_json::json!({"alias": "web", "port": web, "repo": "app", "url": "http://web.one.stew:7080/"}),
+            serde_json::json!({"alias": "api", "port": api, "repo": "app", "url": "http://api.app.one.stew:7080/"}),
+            serde_json::json!({"alias": "api", "port": other, "repo": "lib", "url": "http://api.lib.one.stew:7080/"}),
         ]
     );
+    // each URL reaches its port
+    for l in &lines {
+        let host = l["url"].as_str().unwrap()["http://".len()..].trim_end_matches(":7080/");
+        let want = if l["port"] == other {
+            "served-by-other"
+        } else if l["port"] == web {
+            "served-by-web"
+        } else {
+            "served-by-api"
+        };
+        assert_eq!(get(port, host), (200, want.to_string()), "{host}");
+    }
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("bad/bento.yaml"), "{err}");
     let _ = std::fs::remove_dir_all(&root);

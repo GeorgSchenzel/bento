@@ -30,7 +30,7 @@ bento cell create <name> <cell> [-e K=V]… [--json]   boots the box if it is st
 bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir; without
                                          --force refused while processes or containers run in it
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
-bento cell ls <name> [--json]            never boots the box
+bento cell ls <name> [--json]            never boots the box (a stopped one lists none)
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento cp <name>:<path> <host path>       docker cp's rules, either direction
 bento ls [--json]                        a box's state, a changed config, stale DNS
@@ -53,8 +53,10 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
   mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and
-  recreates; `rm` deletes it. The rootfs is reset when a box is recreated (its
-  global config changed). Its size is fixed at the first create (`disk_gib`,
+  recreates; `rm` deletes it. The rootfs is reset when a box is recreated: at
+  a boot after what msb sets up changed (the image, `files`, `git`,
+  `channels`, `proxy.port`); the rest of the config (`env`, `env_files`,
+  `tools`, `copy`) applies at each boot or exec. Its size is fixed at the first create (`disk_gib`,
   64 by default).
 - **Network**: a box reaches the internet and msb's DNS, never the host's own
   services (channels are the way to them). msb hands a box the host's DNS
@@ -67,19 +69,21 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   `nsenter --net` (default dir `/workspace/<cell>`, env plus the cell's
   `create -e`, `DOCKER_HOST` and `BENTO_CELL`); what it starts stays there.
   Each cell has its own dockerd, started on the first connection to its
-  socket (`tools/bento-dockerd.py` hands dockerd the listening socket) with
-  pools outside 172.16/12; there is no box-level dockerd. Names: a dnsmasq on
+  socket (`tools/bento-dockerd.py`, one process for all of a box's cells,
+  hands dockerd the listening socket) with pools outside 172.16/12; there is
+  no box-level dockerd. Names: a dnsmasq on
   `10.199.0.1` forwards to msb's gateway, and the box's `/etc/resolv.conf`
   points at it, for every cell and container. Every boot makes the NAT, the
-  resolver and each recorded cell again; docker data and images stay on the
-  disk.
+  resolver and each recorded cell again, and starts the dockerd of each cell
+  that has docker data (its containers with a restart policy come back);
+  docker data and images stay on the disk. Before a box stops, each cell's
+  dockerd stops its containers.
 - **Proxy** (`tools/bento-proxy.py`): one port (`proxy.port`, default 7080),
   published at boot on the box's loopback address; nothing else of a box is
   published. `http://<label>.<stew>.stew:<port>/` reaches `127.0.0.1:<port>`
   in a cell's namespace (loopback-only dev servers too), websockets included:
-  `<stew>` is a cell's name or the part after its last `-` when unique,
-  `<label>` a port, or an alias from `ports:` (`web: 8080`; the old list form
-  still reads) in `/workspace/<cell>/bento.yaml` (repo `root`) or
+  `<stew>` is a cell's name, `<label>` a port, or an alias from `ports:`
+  (`web: 8080`) in `/workspace/<cell>/bento.yaml` (repo `root`) or
   `/workspace/<cell>/<repo>/bento.yaml`, read at each request;
   `<alias>.<repo>` picks one when two repos declare it. Unknown names are a
   404, a port nobody listens on a 502. In the box `*.stew` resolves to the

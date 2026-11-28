@@ -534,13 +534,7 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
                 print_json(&ports)?;
             } else {
                 for p in &ports {
-                    println!(
-                        "{:>5}  {:12}  {:12}  {}",
-                        p.port,
-                        p.alias.as_deref().unwrap_or("-"),
-                        p.repo,
-                        p.url
-                    );
+                    println!("{:>5}  {:12}  {:12}  {}", p.port, p.alias, p.repo, p.url);
                 }
             }
         }
@@ -818,7 +812,6 @@ mod tests {
                 proxy_port: 7080,
                 host_dns: None,
             }),
-            cells: Default::default(),
         };
         let env = command_env(&st, &[], &[("B".into(), "exec".into())], false).unwrap();
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -856,7 +849,6 @@ mod tests {
                 proxy_port: 7080,
                 host_dns: None,
             }),
-            cells: Default::default(),
         };
         let cell = [
             ("B".to_string(), "cell".to_string()),

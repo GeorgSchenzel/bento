@@ -160,6 +160,7 @@ files:
   - {guest: ~/.config/e2e-ro, host: $H/ro}
   - {guest: /etc/e2e-ro-file, host: $H/ro/file}
 $A_FILES
+${2:-}
 copy:
   - {guest: /etc/e2e-copy, host: $H/copy.txt}
   - {guest: /etc/e2e-keep, host: $H/keep.txt, if_missing: true}
@@ -319,21 +320,26 @@ check "after stop/start: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootf
 check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-2
 check "copy if_missing: the box's version stays" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-edited
 
-KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
 write_config "  E2E_ENV2: x"
 ls_of() { "$B" ls --json | json_get "[(b['state'], b['config_changed']) for b in d['boxes'] if b['name']=='$1']"; }
 check "a changed config shows as config_changed" test "$(ls_of p0-a)" = "[('running', True)]"
 check "start on a running box warns about the config" sh -c "'$B' start p0-a 2>&1 | grep -q 'config changed'"
-expect_code "restart recreates" 0 bento restart p0-a
+expect_code "restart applies a changed env" 0 bento restart p0-a
+check "... without a recreate: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
+check "... the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
+check "config_changed is false again" test "$(ls_of p0-a)" = "[('running', False)]"
+KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
+write_config "  E2E_ENV2: x" "  - {guest: /etc/e2e-ro-2, host: $H/ro/file}"
+expect_code "a changed spec (a new files entry) recreates" 0 bento restart p0-a
+check "... said so" grep -q "recreating (its spec changed" "$H/last.err"
+check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
 check "after a recreate: workspace, HOME, hc's state" \
   test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
 h
 id1"
 expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
-check "after a recreate: the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
+check "after a recreate: the new spec" test "$(out_of p0-a -- cat /etc/e2e-ro-2)" = ro-content
 check "after a recreate: the store stays" sh -c "test -n '$KEEP' && '$B' exec p0-a -- nix path-info '$KEEP' </dev/null >/dev/null 2>&1"
-check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
-check "config_changed is false again" test "$(ls_of p0-a)" = "[('running', False)]"
 
 section "enter, stop under a command"
 bento stop p0-a >/dev/null 2>&1
@@ -432,7 +438,7 @@ for c in one two; do
   check "after a restart: $c's DNS and HTTPS" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
 done
 expect_code "stop the box" 0 bento stop p0-a
-check "cell ls of a stopped box: down, without booting it" sh -c "test \"\$('$B' cell ls p0-a --json)\" = '[{\"name\":\"one\",\"dir\":\"/workspace/one\",\"state\":\"down\"},{\"name\":\"two\",\"dir\":\"/workspace/two\",\"state\":\"down\"}]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+check "cell ls of a stopped box: none, without booting it" sh -c "test \"\$('$B' cell ls p0-a --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 expect_code "cell stop on a stopped box: 0" 0 bento cell stop p0-a one
 check "... without booting it" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 bento start p0-a >/dev/null 2>&1
@@ -454,7 +460,7 @@ expect_code "cell create e2e-stew-k3fq" 0 bento cell create p0-a e2e-stew-k3fq
 for c in one two e2e-stew-k3fq; do
   cx p0-a $c -- sh -c "mkdir -p app/.git lib/.git notrepo api && echo served-by-$c > index.html && echo api-of-$c > api/index.html &&
     printf 'ports:\n  web: 5173\n  api: 5174\n' > app/bento.yaml && printf 'ports: {api: 5175}\n' > lib/bento.yaml &&
-    printf 'ports: [5176]\n' > bento.yaml && printf 'ports: {notes: 5173}\n' > notrepo/bento.yaml &&
+    printf 'ports: {site: 5176}\n' > bento.yaml && printf 'ports: {notes: 5173}\n' > notrepo/bento.yaml &&
     setsid -f python3 -m http.server 5173 --bind 127.0.0.1 >/dev/null 2>&1 &&
     setsid -f python3 -m http.server 5175 --bind 127.0.0.1 --directory api >/dev/null 2>&1" >/dev/null 2>&1
 done
@@ -466,7 +472,8 @@ for c in one two; do
   check "host: web.$c.stew (an alias) reaches $c" test "$(hcurl web.$c.stew)" = served-by-$c
 done
 check "host: 8080.two.stew reaches two's container (docker -p in the cell)" test "$(hcurl 8080.two.stew)" = served-by-two
-check "host: the short form of a cell name" test "$(hcurl web.k3fq.stew)" = served-by-e2e-stew-k3fq
+check "host: a whole cell name" test "$(hcurl web.e2e-stew-k3fq.stew)" = served-by-e2e-stew-k3fq
+check "host: no short form of a cell name" test "$(hcode web.k3fq.stew)" = 404
 check "an alias in two repos is refused, naming both" sh -c "test \"\$(curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/)\" != api-of-one && curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/ | grep -q 'app and lib'"
 check "... <alias>.<repo> picks one" test "$(hcurl api.lib.one.stew)" = api-of-one
 for h in nope.stew 5173.nope.stew one.stew notes.one.stew; do
@@ -475,10 +482,10 @@ done
 check "a dead port is a 502" test "$(hcode 5999.one.stew)" = 502
 check "inside a cell: another cell's URL" test "$(cell_out p0-a one -- curl -sS -m 10 http://5173.two.stew:$P/)" = served-by-two
 check "inside a cell: its own alias" test "$(cell_out p0-a two -- curl -sS -m 10 http://web.two.stew:$P/)" = served-by-two
-check "inside the box's own namespace" test "$(out_of p0-a -- curl -sS -m 10 http://web.k3fq.stew:$P/)" = served-by-e2e-stew-k3fq
+check "inside the box's own namespace" test "$(out_of p0-a -- curl -sS -m 10 http://web.e2e-stew-k3fq.stew:$P/)" = served-by-e2e-stew-k3fq
 check "from a container in a cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://5173.one.stew:$P/)" = served-by-one
 check "from a container in a cell, to its own cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://web.two.stew:$P/)" = served-by-two
-check "cell ports --json" test "$("$B" cell ports p0-a one --json 2>/dev/null)" = '[{"alias":null,"port":5176,"repo":"root","url":"http://5176.one.stew:7080/"},{"alias":"web","port":5173,"repo":"app","url":"http://web.one.stew:7080/"},{"alias":"api","port":5174,"repo":"app","url":"http://api.app.one.stew:7080/"},{"alias":"api","port":5175,"repo":"lib","url":"http://api.lib.one.stew:7080/"}]'
+check "cell ports --json" test "$("$B" cell ports p0-a one --json 2>/dev/null)" = '[{"alias":"site","port":5176,"repo":"root","url":"http://site.one.stew:7080/"},{"alias":"web","port":5173,"repo":"app","url":"http://web.one.stew:7080/"},{"alias":"api","port":5174,"repo":"app","url":"http://api.app.one.stew:7080/"},{"alias":"api","port":5175,"repo":"lib","url":"http://api.lib.one.stew:7080/"}]'
 expect_code "cell ports of a missing cell is 121" 121 bento cell ports p0-a nope
 cx p0-a one -- sh -c "printf 'ports:\n  web: 5175\n' > app/bento.yaml" >/dev/null 2>&1
 check "aliases are read at request time" test "$(hcurl web.one.stew)" = api-of-one
