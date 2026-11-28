@@ -131,11 +131,12 @@ in
         description = ''
           claude accounts by name: the path of a file holding each one's
           `claude setup-token` token (read on the host at each exec; only the
-          path goes into the config; an unreadable one fails every exec, enter
-          and cp, 125). Every exec gets each as CLAUDE_ACCOUNT_<NAME>_TOKEN, and
-          the default one as CLAUDE_CODE_OAUTH_TOKEN: a launcher picks another
-          by setting CLAUDE_CODE_OAUTH_TOKEN from its variable (stew's
-          `--account`).
+          path goes into the config; an unreadable one is a warning, and its
+          variable stays unset). Every exec gets each as
+          CLAUDE_ACCOUNT_<NAME>_TOKEN, and the default one as
+          CLAUDE_CODE_OAUTH_TOKEN: a launcher picks another by setting
+          CLAUDE_CODE_OAUTH_TOKEN from its variable (a `claude` wrapper in
+          this preset is planned for that).
         '';
       };
       defaultAccount = lib.mkOption {
