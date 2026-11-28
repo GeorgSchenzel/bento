@@ -475,37 +475,37 @@ IP=$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['
 P=7080 # the default proxy.port
 expect_code "cell create e2e-stew-k3fq" 0 bento cell create p0-a e2e-stew-k3fq
 for c in one two e2e-stew-k3fq; do
-  cx p0-a $c -- sh -c "mkdir -p app/.git lib/.git notrepo api && echo served-by-$c > index.html && echo api-of-$c > api/index.html &&
-    printf 'ports:\n  web: 5173\n  api: 5174\n' > app/bento.yaml && printf 'ports: {api: 5175}\n' > lib/bento.yaml &&
-    printf 'ports: {site: 5176}\n' > bento.yaml && printf 'ports: {notes: 5173}\n' > notrepo/bento.yaml &&
-    setsid -f python3 -m http.server 5173 --bind 127.0.0.1 >/dev/null 2>&1 &&
-    setsid -f python3 -m http.server 5175 --bind 127.0.0.1 --directory api >/dev/null 2>&1" >/dev/null 2>&1
+  cx p0-a $c -- sh -c "echo served-by-$c > index.html && setsid -f python3 -m http.server 5173 --bind 127.0.0.1 >/dev/null 2>&1" >/dev/null 2>&1
 done
+# one port on IPv4 and IPv6 at once
+cx p0-a one -- sh -c "mkdir -p api && echo api-of-one > api/index.html &&
+  setsid -f python3 -m http.server 5175 --bind 127.0.0.1 --directory api >/dev/null 2>&1 &&
+  setsid -f python3 -m http.server 5175 --bind ::1 --directory api >/dev/null 2>&1" >/dev/null 2>&1
 sleep 1
 hcurl() { curl -sS -m 10 --resolve "$1:$P:$IP" "http://$1:$P/" 2>&1; }  # from the host, as a resolver rule would
 hcode() { curl -s -m 10 -o /dev/null -w '%{http_code}' --resolve "$1:$P:$IP" "http://$1:$P/"; }
 for c in one two; do
   check "host: 5173.$c.stew reaches $c" test "$(hcurl 5173.$c.stew)" = served-by-$c
-  check "host: web.$c.stew (an alias) reaches $c" test "$(hcurl web.$c.stew)" = served-by-$c
 done
 check "host: 8080.two.stew reaches two's container (docker -p in the cell)" test "$(hcurl 8080.two.stew)" = served-by-two
-check "host: a whole cell name" test "$(hcurl web.e2e-stew-k3fq.stew)" = served-by-e2e-stew-k3fq
-check "host: no short form of a cell name" test "$(hcode web.k3fq.stew)" = 404
-check "an alias in two repos is refused, naming both" sh -c "test \"\$(curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/)\" != api-of-one && curl -s -m 10 --resolve api.one.stew:$P:$IP http://api.one.stew:$P/ | grep -q 'app and lib'"
-check "... <alias>.<repo> picks one" test "$(hcurl api.lib.one.stew)" = api-of-one
-for h in nope.stew 5173.nope.stew one.stew notes.one.stew; do
+check "host: a whole cell name" test "$(hcurl 5173.e2e-stew-k3fq.stew)" = served-by-e2e-stew-k3fq
+check "host: no short form of a cell name" test "$(hcode 5173.k3fq.stew)" = 404
+check "host: 5175.one.stew" test "$(hcurl 5175.one.stew)" = api-of-one
+for h in nope.stew 5173.nope.stew one.stew web.one.stew 5173.app.one.stew; do
   check "an unknown name is a 404 ($h)" test "$(hcode $h)" = 404
 done
 check "a dead port is a 502" test "$(hcode 5999.one.stew)" = 502
 check "inside a cell: another cell's URL" test "$(cell_out p0-a one -- curl -sS -m 10 http://5173.two.stew:$P/)" = served-by-two
-check "inside a cell: its own alias" test "$(cell_out p0-a two -- curl -sS -m 10 http://web.two.stew:$P/)" = served-by-two
-check "inside the box's own namespace" test "$(out_of p0-a -- curl -sS -m 10 http://web.e2e-stew-k3fq.stew:$P/)" = served-by-e2e-stew-k3fq
+check "inside a cell: its own URL" test "$(cell_out p0-a two -- curl -sS -m 10 http://5173.two.stew:$P/)" = served-by-two
+check "inside the box's own namespace" test "$(out_of p0-a -- curl -sS -m 10 http://5173.e2e-stew-k3fq.stew:$P/)" = served-by-e2e-stew-k3fq
 check "from a container in a cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://5173.one.stew:$P/)" = served-by-one
-check "from a container in a cell, to its own cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://web.two.stew:$P/)" = served-by-two
-check "cell ports --json" test "$("$B" cell ports p0-a one --json 2>/dev/null)" = '[{"alias":"site","port":5176,"repo":"root","url":"http://site.one.stew:7080/"},{"alias":"web","port":5173,"repo":"app","url":"http://web.one.stew:7080/"},{"alias":"api","port":5174,"repo":"app","url":"http://api.app.one.stew:7080/"},{"alias":"api","port":5175,"repo":"lib","url":"http://api.lib.one.stew:7080/"}]'
+check "from a container in a cell, to its own cell" test "$(cell_out p0-a two -- docker run --rm alpine:3 wget -qO- http://5173.two.stew:$P/)" = served-by-two
+check "cell ports --json: what listens, a port on IPv4 and IPv6 once" test "$("$B" cell ports p0-a one --json)" = '[{"port":5173,"url":"http://5173.one.stew:7080/"},{"port":5175,"url":"http://5175.one.stew:7080/"}]'
+check "... in plain text" test "$("$B" cell ports p0-a one)" = " 5173  http://5173.one.stew:7080/
+ 5175  http://5175.one.stew:7080/"
+check "... a container's published port too" sh -c "'$B' cell ports p0-a two --json | grep -q '{\"port\":5173,\"url\":\"http://5173.two.stew:7080/\"},.*{\"port\":8080,\"url\":\"http://8080.two.stew:7080/\"}'"
 expect_code "cell ports of a missing cell is 121" 121 bento cell ports p0-a nope
-cx p0-a one -- sh -c "printf 'ports:\n  web: 5175\n' > app/bento.yaml" >/dev/null 2>&1
-check "aliases are read at request time" test "$(hcurl web.one.stew)" = api-of-one
+expect_code "cell ports of a missing box is 121" 121 bento cell ports p0-none one
 expect_code "restart" 0 bento restart p0-a
 check "after a restart: the proxy is published again" test "$(curl -sf -m 10 --retry 10 --retry-all-errors --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>/dev/null)" = served-by-two
 check "after a restart: a cell that never used docker has no dockerd" sh -c "'$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/two/' </dev/null >/dev/null && ! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/e2e-stew-k3fq/' </dev/null >/dev/null"

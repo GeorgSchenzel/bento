@@ -33,10 +33,7 @@
             '';
           bento-cell = script "bento-cell" "${pkgs.bash}/bin/bash" ./bento-cell.sh;
           bento-dockerd = script "bento-dockerd" "${pkgs.python3}/bin/python3" ./bento-dockerd.py;
-          # its own python (bento.yaml is YAML): the box's python3 stays plain
-          bento-proxy =
-            script "bento-proxy" "${pkgs.python3.withPackages (ps: [ ps.pyyaml ])}/bin/python3"
-              ./bento-proxy.py;
+          bento-proxy = script "bento-proxy" "${pkgs.python3}/bin/python3" ./bento-proxy.py;
         in
         {
           default = pkgs.buildEnv {
@@ -65,7 +62,7 @@
               uv
               socat # channel shims
               ncurses # terminfo for the host's TERM
-              iproute2 # cells' namespaces and veths
+              iproute2 # cells' namespaces and veths, `ss` for their ports
               nftables # cells' NAT
               dnsmasq # the in-box resolver
             ];

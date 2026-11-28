@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """bento-proxy: the box's HTTP proxy to its cells (CELLS.md, Proxy).
 
-  bento-proxy serve --port <n>   listen on 0.0.0.0:<n> in the box's own namespace
-  bento-proxy ports <cell> --port <n>   the cell's declared ports and their URLs, as JSON lines
+  bento-proxy --port <n>   listen on 0.0.0.0:<n> in the box's own namespace
 
-`serve` routes each connection by its Host, `<label>.<stew>.stew[:port]`:
-`<stew>` is a cell's name; `<label>` is a port number, or an alias from
-`ports:` in the cell's `bento.yaml` files (read at each request), or
-`<alias>.<repo>` (needed when two repos declare the alias). It
+It routes each connection by its Host, `<port>.<cell>.stew[:port]`: it
 opens a socket in the cell's network namespace (setns on this thread only,
 then back), dials 127.0.0.1:<port> there, sends the request head on and
 relays bytes both ways, so websocket upgrades pass too. Routing is per
@@ -18,31 +14,20 @@ ends its relay and its threads. Unknown names get a plain-text 404, a port nobod
 resolver answers `*.stew` with an address of this namespace, so the same URL
 works from the host, every cell and every container.
 
-A cell's `bento.yaml` files: `/workspace/<cell>/bento.yaml` (repo `root`) and
-`/workspace/<cell>/<repo>/bento.yaml` of each dir with its own `.git`.
-`ports:` maps aliases to ports (`web: 8080`). Whatever is wrong with a file is
-a warning; the file is skipped.
-
 BENTO_PROXY_ROOT (tests only) puts every path under another dir and dials
 without entering a namespace.
 """
 import argparse
-import json
 import os
 import re
 import socket
 import sys
 import threading
 
-import yaml
-
 TEST_ROOT = os.environ.get("BENTO_PROXY_ROOT", "")
 CELLS = TEST_ROOT + "/bento/data/cells"
-WORKSPACE = TEST_ROOT + "/workspace"
 NETNS = TEST_ROOT + "/var/run/netns"
-ROOT_REPO = "root"  # the repo name of a bento.yaml at the cell's root
 MAX_HEAD = 64 * 1024
-MAX_FILE = 64 * 1024
 HEAD_TIMEOUT = 30
 
 LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -56,120 +41,9 @@ class Refused(Exception):
         self.text = text
 
 
-# ------------------------------------------------------------------ cells
-
-def cells():
-    """The box's cells: those with a record and a namespace."""
-    try:
-        names = os.listdir(CELLS)
-    except FileNotFoundError:
-        return []
-    return sorted(n for n in names
-                  if os.path.isfile(f"{CELLS}/{n}/index") and os.path.exists(f"{NETNS}/{n}"))
-
-
-def find_cell(stew):
-    """A cell by its name."""
-    if stew in cells():
-        return stew
-    raise Refused(404, f"no such stew: {stew}")
-
-
-# ---------------------------------------------------------------- ports
-
-def parse_ports(path, text, warn):
-    """[(alias, port)] of one bento.yaml; None (with a warning) to skip it."""
-    try:
-        doc = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        warn(f"{path}: invalid YAML, skipped ({str(e).splitlines()[0]})")
-        return None
-    if doc is None:
-        return []
-    if not isinstance(doc, dict):
-        warn(f"{path}: not a mapping, skipped")
-        return None
-    for key in doc:
-        if key != "ports":
-            warn(f"{path}: unknown key `{key}` ignored")
-    ports = doc.get("ports")
-    if ports is None:
-        return []
-
-    def port_ok(p):
-        return isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536
-
-    if isinstance(ports, dict):
-        if all(isinstance(a, str) and LABEL.match(a) and not a.isdigit() and port_ok(p)
-               for a, p in ports.items()):
-            return list(ports.items())
-    warn(f"{path}: `ports` must map names (lowercase letters, digits, '-') to TCP ports; skipped")
-    return None
-
-
-def read_file(path):
-    with open(path, "rb") as f:
-        return f.read(MAX_FILE).replace(b"\0", b"").decode("utf-8", "replace")
-
-
-def declared(cell, warn):
-    """[(repo, alias, port)] of a cell, read now."""
-    out = []
-    base = f"{WORKSPACE}/{cell}"
-    files = [(ROOT_REPO, f"{base}/bento.yaml")]
-    try:
-        repos = sorted(os.listdir(base))
-    except FileNotFoundError:
-        repos = []
-    for r in repos:
-        if os.path.exists(f"{base}/{r}/.git"):
-            files.append((r, f"{base}/{r}/bento.yaml"))
-    for repo, path in files:
-        try:
-            text = read_file(path)
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-            continue
-        except OSError as e:
-            warn(f"{path}: {e.strerror}, skipped")
-            continue
-        for alias, port in parse_ports(path, text, warn) or []:
-            out.append((repo, alias, port))
-    return out
-
-
-def resolve_label(cell, labels):
-    """The port for `<port>`, `<alias>` or `<alias>.<repo>` in a cell."""
-    if len(labels) == 1 and labels[0].isdigit():
-        port = int(labels[0])
-        if 0 < port < 65536:
-            return port
-        raise Refused(404, f"no such port: {labels[0]}")
-    alias = labels[0]
-    repo = labels[1] if len(labels) == 2 else None
-    found = [(r, p) for r, a, p in declared(cell, lambda w: None)
-             if a == alias and (repo is None or r == repo)]
-    if not found:
-        where = f"repo {repo} of " if repo else ""
-        raise Refused(404, f"no alias '{alias}' in {where}{cell}")
-    if len(found) > 1:
-        repos = " and ".join(r for r, _ in found)
-        raise Refused(409, f"alias '{alias}' is defined by both {repos} in {cell}; "
-                           f"use {alias}.<repo>.{cell}.stew")
-    return found[0][1]
-
-
-def urls(cell, port, warn):
-    """[{alias, port, repo, url}] of a cell: `<alias>.<cell>`, or
-    `<alias>.<repo>.<cell>` for an alias more than one repo declares (what
-    resolve_label refuses in its plain form)."""
-    found = declared(cell, warn)
-    out = []
-    for repo, alias, p in found:
-        shared = sum(1 for _, a, _ in found if a == alias) > 1
-        label = f"{alias}.{repo}" if shared else alias
-        out.append({"alias": alias, "port": p, "repo": repo,
-                    "url": f"http://{label}.{cell}.stew:{port}/"})
-    return out
+def is_cell(name):
+    """Whether a cell has a record and a namespace (is up)."""
+    return os.path.isfile(f"{CELLS}/{name}/index") and os.path.exists(f"{NETNS}/{name}")
 
 
 def route(host):
@@ -178,16 +52,20 @@ def route(host):
     if not name.endswith(".stew"):
         raise Refused(404, f"not a .stew name: {name}")
     labels = name[:-len(".stew")].split(".")
-    if len(labels) < 2 or len(labels) > 3 or not all(LABEL.match(l) for l in labels):
-        raise Refused(404, f"no such stew: want <port or alias>.<stew>.stew, got {name}")
-    cell = find_cell(labels[-1])
-    return cell, resolve_label(cell, labels[:-1])
+    if len(labels) != 2 or not all(LABEL.match(l) for l in labels):
+        raise Refused(404, f"no such stew: want <port>.<stew>.stew, got {name}")
+    label, cell = labels
+    if not is_cell(cell):
+        raise Refused(404, f"no such stew: {cell}")
+    if not label.isdigit() or not 0 < int(label) < 65536:
+        raise Refused(404, f"no such port: {label}")
+    return cell, int(label)
 
 
 # ---------------------------------------------------------------- serve
 
 def reply(conn, code, text):
-    reason = {404: "Not Found", 409: "Conflict", 431: "Request Header Fields Too Large",
+    reason = {404: "Not Found", 431: "Request Header Fields Too Large",
               502: "Bad Gateway", 400: "Bad Request"}.get(code, "Error")
     body = (text + "\n").encode()
     conn.sendall(b"HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
@@ -292,19 +170,8 @@ def serve(port):
 
 def main():
     ap = argparse.ArgumentParser(prog="bento-proxy")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("serve")
-    s.add_argument("--port", type=int, required=True)
-    p = sub.add_parser("ports")
-    p.add_argument("cell")
-    p.add_argument("--port", type=int, required=True)
-    a = ap.parse_args()
-    if a.cmd == "serve":
-        serve(a.port)
-    else:
-        warn = lambda w: print(f"warning: {w}", file=sys.stderr)  # noqa: E731
-        for entry in urls(a.cell, a.port, warn):
-            print(json.dumps(entry))
+    ap.add_argument("--port", type=int, required=True)
+    serve(ap.parse_args().port)
 
 
 if __name__ == "__main__":

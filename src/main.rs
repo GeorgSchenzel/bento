@@ -140,7 +140,7 @@ enum CellAction {
         #[arg(long)]
         json: bool,
     },
-    /// A cell's declared ports and their URLs through the box's proxy (never boots it)
+    /// The TCP ports something listens on in a cell, with their URLs through the box's proxy (never boots it)
     Ports {
         #[arg(value_name = "BOX")]
         box_name: String,
@@ -458,7 +458,7 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
                 print_json(&ports)?;
             } else {
                 for p in &ports {
-                    println!("{:>5}  {:12}  {:12}  {}", p.port, p.alias, p.repo, p.url);
+                    println!("{:>5}  {}", p.port, p.url);
                 }
             }
         }
@@ -593,7 +593,6 @@ mod tests {
                     ("G".into(), "g".into()),
                 ],
                 env_files: vec![("TOK".into(), d.join("tok"))],
-                proxy_port: 7080,
                 host_dns: None,
             }),
         };
@@ -630,7 +629,6 @@ mod tests {
             boot: Some(state::Boot {
                 env: vec![("PATH".into(), "/p".into())],
                 env_files: vec![],
-                proxy_port: 7080,
                 host_dns: None,
             }),
         };

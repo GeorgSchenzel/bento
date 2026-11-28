@@ -9,8 +9,8 @@ read-write: files go in and out with `bento exec` (`-i -- tar -x …` in,
 `-- tar -c …` out). bento knows nothing of repos or agents; agents are tools and config files (see the
 home-manager presets).
 
-The interface (commands, flags, exit codes, `--json`, the config and
-`bento.yaml`) is `contracts.md` v2 in the stew notes, with cells and the
+The interface (commands, flags, exit codes, `--json`, the config) is
+`contracts.md` v2 in the stew notes, with cells and the
 proxy in `CELLS.md`; this README is a summary.
 
 Linux (x86_64, aarch64) with KVM. macOS is for later.
@@ -31,7 +31,8 @@ bento cell rm <name> <cell> [--force]    its namespace, docker data, record and 
                                          --force refused while processes or containers run in it
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
 bento cell ls <name> [--json]            each cell, `up` or `down`; never boots the box
-bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
+bento cell ports <name> <cell> [--json]  the TCP ports something listens on in it, with their URLs;
+                                         never boots the box (a stopped one lists none)
 bento ls [--json]                        a box's state, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 ```
@@ -40,7 +41,10 @@ bento gc <name>                          collect the garbage of the box's nix st
 (`box.json`), written at `cell create` and `cell rm`; a running box is asked,
 and the record is brought in line with what it says. `down` only says the
 box is not running: a cell has no stopped state of its own. `--json`:
-`[{"name","dir","state"}]`.
+`[{"name","dir","state"}]`. `cell ports` lists what listens in the cell's
+network namespace right now (IPv4 and IPv6 merged, each port once, sorted;
+a container's published port too): `--json`
+`[{"port":8080,"url":"http://8080.<cell>.stew:<proxy port>/"}]`.
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
 `--no-start`, 123 name exists, 125 any other bento failure; `exec` passes the command's
@@ -94,13 +98,10 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   dockerd stops its containers.
 - **Proxy** (`tools/bento-proxy.py`): one port (`proxy.port`, default 7080),
   published at boot on the box's loopback address; nothing else of a box is
-  published. `http://<label>.<stew>.stew:<port>/` reaches `127.0.0.1:<port>`
-  in a cell's namespace (loopback-only dev servers too), websockets included:
-  `<stew>` is a cell's name, `<label>` a port, or an alias from `ports:`
-  (`web: 8080`) in `/workspace/<cell>/bento.yaml` (repo `root`) or
-  `/workspace/<cell>/<repo>/bento.yaml`, read at each request;
-  `<alias>.<repo>` picks one when two repos declare it. Unknown names are a
-  404, a port nobody listens on a 502. In the box `*.stew` resolves to the
+  published. `http://<port>.<cell>.stew:<proxy port>/` reaches
+  `127.0.0.1:<port>` in the cell's namespace (loopback-only dev servers
+  too), websockets included; `<cell>` is the cell's whole name. Unknown
+  names are a 404, a port nobody listens on a 502. In the box `*.stew` resolves to the
   proxy (the in-box resolver); on the host bento sets up no DNS: map `.stew`
   to the box's address yourself (`curl --resolve` will do).
 - **Channels**: a vsock route per global channel, offered in the box as

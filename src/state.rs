@@ -52,9 +52,6 @@ pub struct Boot {
     pub env: Vec<(String, String)>,
     /// Read at each exec.
     pub env_files: Vec<(String, PathBuf)>,
-    /// The proxy's port, published on the box's address (0: before the proxy).
-    #[serde(default)]
-    pub proxy_port: u16,
     /// The host's DNS servers as msb handed them to the box (util::host_dns).
     #[serde(default)]
     pub host_dns: Option<String>,

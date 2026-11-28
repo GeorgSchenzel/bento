@@ -584,7 +584,6 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     st.boot = Some(Boot {
         env: guest::merge_env(&[&own, &config.env]),
         env_files: config.env_files.clone(),
-        proxy_port: config.proxy.port,
         host_dns: util::host_dns(),
     });
     state::save(instance, st)?;

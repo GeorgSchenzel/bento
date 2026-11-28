@@ -137,36 +137,39 @@ fn views(cells: &[String], state: &'static str) -> Vec<CellView> {
         .collect()
 }
 
-/// A port a cell declares, with its URL through the box's proxy (as
-/// bento-proxy computes it).
-#[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
-pub struct PortEntry {
-    pub alias: String,
+/// A port something listens on in a cell, with its URL through the box's
+/// proxy.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PortView {
     pub port: u16,
-    /// The repo whose `bento.yaml` declares it (`root`: the cell's own).
-    pub repo: String,
     pub url: String,
 }
 
-/// `cell ports`: what the cell's `bento.yaml` files declare, as the proxy
-/// reads them, with their URLs. Never boots the box: a stopped box's list is
-/// empty.
-pub async fn ports(instance: &Instance, box_name: &str, cell: &str) -> Result<Vec<PortEntry>> {
+/// `cell ports`: the TCP ports something listens on in the cell's network
+/// namespace now, sorted, each once. Never boots the box: a stopped box's
+/// list is empty.
+pub async fn ports(instance: &Instance, box_name: &str, cell: &str) -> Result<Vec<PortView>> {
     names::check_cell(cell)?;
     names::check_box(box_name)?;
-    let (st, sb) = boxes::if_running(instance, box_name).await?;
-    let Some(sb) = sb else {
+    let Some(sb) = boxes::if_running(instance, box_name).await?.1 else {
         return Ok(vec![]);
     };
-    let proxy_port = st.boot.as_ref().map_or(0, |b| b.proxy_port).to_string();
-    let out = tool(&sb, box_name, &["ports", cell, &proxy_port]).await?;
-    for w in String::from_utf8_lossy(&out.stderr).lines() {
-        eprintln!("bento: {w}");
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let out = tool(&sb, box_name, &["ports", cell]).await?;
+    Ok(parse_ports(&out.stdout))
+}
+
+/// bento-cell's `<port> <url>` lines.
+fn parse_ports(out: &[u8]) -> Vec<PortView> {
+    String::from_utf8_lossy(out)
         .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect())
+        .filter_map(|l| {
+            let (port, url) = l.split_once(' ')?;
+            Some(PortView {
+                port: port.parse().ok()?,
+                url: url.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// What `exec --cell` adds to a command's env, with the cell made sure to be
@@ -206,6 +209,24 @@ mod tests {
         );
         assert!(parse_env(b"").is_empty());
         assert!(parse_env(b"noequals\0=v\0").is_empty());
+    }
+
+    #[test]
+    fn listening_ports() {
+        assert_eq!(
+            parse_ports(b"5173 http://5173.c.stew:7080/\n8080 http://8080.c.stew:7080/\nbad\n"),
+            [
+                PortView {
+                    port: 5173,
+                    url: "http://5173.c.stew:7080/".into()
+                },
+                PortView {
+                    port: 8080,
+                    url: "http://8080.c.stew:7080/".into()
+                }
+            ]
+        );
+        assert!(parse_ports(b"").is_empty());
     }
 
     #[test]

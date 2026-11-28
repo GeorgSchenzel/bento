@@ -11,7 +11,7 @@
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
-#   bento-cell ports <cell> <port>    its declared ports and their URLs (bento-proxy ports)
+#   bento-cell ports <cell>           `<port> <url>` per TCP port something listens on in it now
 #
 # Exit codes: 3 no such cell, 4 it exists, 5 busy, 1 anything else.
 #
@@ -125,11 +125,13 @@ EOF
 }
 
 # bento-proxy on $1, in this namespace, on every address: the host reaches it
-# through msb's published port, cells and containers through $DNS.
+# through msb's published port, cells and containers through $DNS. Its port
+# is kept for `ports`' URLs.
 proxy() {
   local i
+  echo "$1" >"$RUN/proxy.port"
   alive "$RUN/proxy.pid" && return 0
-  setsid bento-proxy serve --port "$1" </dev/null >>"$RUN/proxy.log" 2>&1 9>&- &
+  setsid bento-proxy --port "$1" </dev/null >>"$RUN/proxy.log" 2>&1 9>&- &
   echo $! >"$RUN/proxy.pid"
   for ((i = 0; i < 100; i++)); do
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
@@ -342,8 +344,13 @@ case $cmd in
     names
     ;;
   ports)
+    # TCP listeners in the cell's namespace, IPv4 and IPv6, each port once;
+    # the URL is the proxy's name for it
     need "${1:-}"
-    exec bento-proxy ports "$1" --port "${2:?usage: bento-cell ports <cell> <proxy port>}"
+    [ -e "$NETNS/$1" ] || exit 0
+    p=$(cat "$RUN/proxy.port")
+    nsenter --net="$NETNS/$1" ss -ltnH | sed -nE 's/^\S+\s+\S+\s+\S+\s+\S*:([0-9]+)\s.*/\1/p' | sort -nu |
+      while read -r port; do echo "$port http://$port.$1.stew:$p/"; done
     ;;
   *)
     die "usage: bento-cell boot|create|up|env|stop|rm|ls|ports …"
