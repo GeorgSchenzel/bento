@@ -55,7 +55,6 @@ pub async fn create(
     cell: &str,
     env: &[(String, String)],
 ) -> Result<Created> {
-    names::check_box(box_name)?;
     names::check_cell(cell)?;
     let (sb, _st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
     let kv: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -73,7 +72,6 @@ pub async fn create(
 /// disk). With `force`, a missing cell is fine and running processes are
 /// stopped.
 pub async fn rm(instance: &Instance, box_name: &str, cell: &str, force: bool) -> Result<()> {
-    names::check_box(box_name)?;
     names::check_cell(cell)?;
     let (sb, _st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
     let mut args = vec!["rm", cell];
@@ -107,6 +105,7 @@ pub struct CellView {
 
 /// `cell ls`: never boots the box; a stopped box lists none.
 pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
+    names::check_box(box_name)?;
     let Some(sb) = boxes::if_running(instance, box_name).await?.1 else {
         return Ok(vec![]);
     };
@@ -143,6 +142,7 @@ pub struct PortEntry {
 /// empty.
 pub async fn ports(instance: &Instance, box_name: &str, cell: &str) -> Result<Vec<PortEntry>> {
     names::check_cell(cell)?;
+    names::check_box(box_name)?;
     let (st, sb) = boxes::if_running(instance, box_name).await?;
     let Some(sb) = sb else {
         return Ok(vec![]);

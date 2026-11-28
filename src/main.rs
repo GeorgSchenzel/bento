@@ -248,7 +248,6 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
 async fn run(instance: &Instance, command: Command) -> Result<u8> {
     match command {
         Command::Create { name, env, json } => {
-            names::check_box(&name)?;
             let env = env
                 .iter()
                 .map(|e| names::parse_env_arg(e))
@@ -453,7 +452,6 @@ fn exec_cwd(workdir: Option<String>, cell: Option<&str>) -> Result<String> {
 }
 
 async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String>) -> Result<u8> {
-    names::check_box(name)?;
     if let Some(c) = &a.cell {
         names::check_cell(c)?;
     }
@@ -493,8 +491,6 @@ async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
             env,
             json,
         } => {
-            names::check_box(&box_name)?;
-            names::check_cell(&cell)?;
             let env = env
                 .iter()
                 .map(|e| names::parse_env_arg(e))
@@ -616,7 +612,6 @@ async fn copy_in(
     name: &str,
     guest_dest: &str,
 ) -> Result<()> {
-    names::check_box(name)?;
     check_guest_path(guest_dest)?;
     let kind = cp::host_kind(host);
     if matches!(kind, cp::Kind::Missing | cp::Kind::NoParent) {
@@ -647,7 +642,6 @@ async fn copy_out(
     host: &std::path::Path,
     dest_arg: &str,
 ) -> Result<()> {
-    names::check_box(name)?;
     check_guest_path(guest_src)?;
     let (sb, st, _) = boxes::ensure_running(instance, name, false).await?;
     let env = command_env(&st, &[], &[], false)?;

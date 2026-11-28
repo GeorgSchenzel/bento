@@ -313,9 +313,8 @@ pub async fn ensure_running_locked(
 }
 
 /// The box's record, and the box when it runs (and has finished booting);
-/// never boots it.
+/// never boots it. The caller checks the name.
 pub async fn if_running(instance: &Instance, name: &str) -> Result<(BoxState, Option<Sandbox>)> {
-    names::check_box(name)?;
     let st = load_box(instance, name)?;
     let sb = match running_handle(&st).await? {
         Some(sb) if initialized(&sb).await => Some(sb),
