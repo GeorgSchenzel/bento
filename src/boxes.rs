@@ -442,7 +442,11 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     check_port(st.ip, config.proxy.port)?;
     let existing = handle(&st.msb_name).await?;
     let label = match &existing {
-        Some(h) => Some(util::label(h, "bento.spec").await),
+        Some(h) => Some(
+            util::label(h, "bento.spec")
+                .await
+                .with_context(|| format!("looking up box '{}'", st.name))?,
+        ),
         None => None,
     };
     let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want) {

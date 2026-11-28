@@ -65,15 +65,13 @@ pub fn host_dns() -> Option<String> {
     (!servers.is_empty()).then(|| servers.join(" "))
 }
 
-/// Label value of an existing sandbox, if any.
-pub async fn label(sb: &Sandbox, key: &str) -> Option<String> {
-    sb.config()
-        .await
-        .ok()?
-        .local_spec()?
-        .labels
-        .get(key)
-        .cloned()
+/// Label value of an existing sandbox, if it has one. Reading the config
+/// (a lookup in msb's database) may fail: that is an error, never "no label".
+pub async fn label(sb: &Sandbox, key: &str) -> Result<Option<String>> {
+    let config = sb.config().await.context("reading the sandbox's config")?;
+    Ok(config
+        .local_spec()
+        .and_then(|spec| spec.labels.get(key).cloned()))
 }
 
 /// Run a script in a sandbox, forwarding its output live to stderr; fails on
