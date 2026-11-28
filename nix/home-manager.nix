@@ -111,7 +111,13 @@ in
       tool = lib.mkOption {
         type = lib.types.str;
         default = "${nixpkgsRef}#claude-code";
-        description = "Flake ref of claude, built in each box.";
+        description = ''
+          Flake ref of claude, built in each box. The default is the package
+          from the nixpkgs revision bento's own flake.lock pins. To choose the
+          version from your own config: `inputs.bento.inputs.nixpkgs.follows =
+          "nixpkgs";` in your system flake (the agents then follow your own
+          nixpkgs), or set this option to any flake ref.
+        '';
       };
       accounts = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
@@ -154,6 +160,13 @@ in
       tool = lib.mkOption {
         type = lib.types.str;
         default = "${nixpkgsRef}#opencode";
+        description = ''
+          Flake ref of opencode, built in each box. The default is the package
+          from the nixpkgs revision bento's own flake.lock pins. To choose the
+          version from your own config: `inputs.bento.inputs.nixpkgs.follows =
+          "nixpkgs";` in your system flake (the agents then follow your own
+          nixpkgs), or set this option to any flake ref.
+        '';
       };
       apiKeyFiles = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;

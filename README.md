@@ -119,6 +119,12 @@ programs.bento = {
 };
 ```
 
+The agents' versions are the packages of the nixpkgs revision bento's own
+flake.lock pins (`agents.<agent>.tool`). To choose them from your own config:
+`inputs.bento.inputs.nixpkgs.follows = "nixpkgs";` in your system flake (the
+agents then follow your own nixpkgs), or set `agents.<agent>.tool` to any flake
+ref.
+
 Nothing of the host's own agent config is mounted or copied: boxes are made from
 this config alone. Every exec gets each claude account's token as
 `CLAUDE_ACCOUNT_<NAME>_TOKEN` (the default one as `CLAUDE_CODE_OAUTH_TOKEN`) and each
