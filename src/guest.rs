@@ -312,10 +312,13 @@ if [ -z "$bound" ]; then
   for m in /nix/store/*-util-linux-minimal-*-mount/bin/mount; do mount=$m; done
   [ -x "$mount" ] || fail "the image has no mount"
   if [ ! -e $D/nix/var/nix/db/db.sqlite ]; then
+    # a store without its db is a seed that didn't finish: seeded again
     echo "bento: seeding the box's nix store from its image" >&2
-    rm -rf $D/nix.seed
+    rm -rf $D/nix.seed $D/nix
     mkdir -p $D/nix.seed
     cp -a /nix/. $D/nix.seed/
+    # on the disk before it is the store: a crash leaves the seed or the store whole
+    sync
     mv -T $D/nix.seed $D/nix
   fi
   "$mount" --bind $D/nix /nix
