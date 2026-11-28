@@ -187,20 +187,23 @@ netns_pids() {
   done
 }
 
-# The cell's dockerd and what it runs for its containers (they live in their
-# own namespaces, but containerd, the shims and docker-proxy in the cell's).
+# Whether process $1 is cell $2's docker: its dockerd and what it runs for its
+# containers (containerd, the shims and docker-proxy live in the cell's
+# namespace), and its containers, which live in its cgroup parent /cell-<cell>
+# (most in their own namespaces, but one with --network host in the cell's).
 is_docker() {
   case $(cat "/proc/$1/comm" 2>/dev/null) in
     dockerd | containerd | containerd-shim* | docker-proxy | runc | docker-init) return 0 ;;
   esac
-  return 1
+  grep -qE "^0::/cell-$2(/|\$)" "/proc/$1/cgroup" 2>/dev/null
 }
 
-# Processes of the cell's own: everything but its docker.
+# Processes of the cell's own: everything but its docker, whose containers
+# its dockerd stops.
 user_pids() {
   local p
   for p in $(netns_pids "$1"); do
-    if ! is_docker "$p"; then echo "$p"; fi
+    if ! is_docker "$p" "$1"; then echo "$p"; fi
   done
 }
 
