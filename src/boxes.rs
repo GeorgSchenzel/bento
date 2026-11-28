@@ -847,7 +847,15 @@ mod tests {
         assert_eq!(fail::code_of(&err), fail::OTHER);
         assert!(format!("{err:#}").contains("proxy.port"));
         drop(taken);
-        assert!(check_port(ip, port).is_ok());
+        // a child another test forks holds a copy of the socket until its
+        // exec closes it (close-on-exec): wait that out
+        assert!((0..200).any(|_| {
+            let free = check_port(ip, port).is_ok();
+            if !free {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            free
+        }));
     }
 
     #[test]

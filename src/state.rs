@@ -248,14 +248,27 @@ pub mod tests {
         assert_eq!(pick_ip(&range, &used), None);
     }
 
+    /// Whether a box's lock is free, waiting up to 2 s: a child another test
+    /// forks holds a copy of every fd (and so the lock) until its exec
+    /// closes them (they are close-on-exec).
+    fn soon_free(i: &Instance, name: &str) -> bool {
+        (0..200).any(|_| {
+            let free = !Lock::box_busy(i, name).unwrap();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        })
+    }
+
     #[test]
     fn box_lock_is_exclusive() {
         let s = Scratch::new("lock");
-        assert!(!Lock::box_busy(&s.0, "a").unwrap());
+        assert!(soon_free(&s.0, "a"));
         let held = Lock::box_lock(&s.0, "a").unwrap();
         assert!(Lock::box_busy(&s.0, "a").unwrap());
-        assert!(!Lock::box_busy(&s.0, "b").unwrap());
+        assert!(soon_free(&s.0, "b"));
         drop(held);
-        assert!(!Lock::box_busy(&s.0, "a").unwrap());
+        assert!(soon_free(&s.0, "a"));
     }
 }
