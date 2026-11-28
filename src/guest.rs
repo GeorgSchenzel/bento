@@ -379,12 +379,23 @@ else echo noparent; fi"#;
 pub const ARCHIVE: &str = r#"set -eu
 tar -c -C "$1" -f - -- "$2""#;
 
-/// Stops every cell at once (bento-cell stop: its processes get HUP, then its
-/// dockerd TERM, which stops its containers), before HANGUP_ALL.
-pub const STOP_CELLS: &str = r#"for c in $(/nix/var/nix/gcroots/bento/tools/bin/bento-cell ls); do
+/// Before HANGUP_ALL: stops the docker activator (no client starts a dockerd
+/// from here on), then every cell at once (bento-cell stop: its own processes
+/// get HUP, then its dockerd TERM, which stops its containers, those with
+/// --network host too), then ends with TERM what bento started in the box
+/// (the proxy, the resolver, nix-daemon; the activator and dnsmasq take HUP
+/// as a reload), so the hang-up doesn't wait out its 5 s for them.
+pub const STOP_CELLS: &str = r#"R=/var/run/cells
+[ -f $R/dockerd.pid ] && kill -TERM "$(cat $R/dockerd.pid)" 2>/dev/null
+for c in $(/nix/var/nix/gcroots/bento/tools/bin/bento-cell ls); do
   /nix/var/nix/gcroots/bento/tools/bin/bento-cell stop "$c" &
 done
-wait"#;
+wait
+for f in $R/proxy.pid $R/dnsmasq.pid; do
+  [ -f $f ] && kill -TERM "$(cat $f)" 2>/dev/null
+done
+/nix/var/nix/gcroots/bento/tools/bin/pkill -TERM -x nix-daemon
+exit 0"#;
 
 /// Signals every process but PID 1 and itself: HUP, then KILL after 5 s.
 /// Run (by bash, it forks nothing while it looks) before a stop, so commands

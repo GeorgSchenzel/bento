@@ -648,9 +648,10 @@ fn warn_config(st: &BoxState, config: Option<&Config>) {
 
 // -------------------------------------------------------------- stop and rm
 
-/// Stop a running box: each cell stops (its processes, then its dockerd and
-/// its containers), every other process gets SIGHUP, then SIGKILL after 5 s,
-/// then the VM stops.
+/// Stop a running box: the docker activator stops, each cell stops (its
+/// processes, then its dockerd and its containers), bento's own daemons get
+/// SIGTERM (guest::STOP_CELLS), every other process SIGHUP, then SIGKILL
+/// after 5 s, then the VM stops.
 async fn halt(st: &BoxState, sb: Option<&Sandbox>) -> Result<()> {
     if let Some(sb) = sb {
         let _ = tokio::time::timeout(
