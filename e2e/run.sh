@@ -448,8 +448,15 @@ for c in one two; do
   check "after a restart: $c's images" test "$(cell_out p0-a $c -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
   check "after a restart: $c's DNS and HTTPS" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
 done
+# a record that drifted (or one from before bento kept cells in it): the
+# next listing of the running box corrects it
+python3 -c "import json, sys; p = sys.argv[1]; r = json.load(open(p)); r.pop('cells', None); json.dump(r, open(p, 'w'))" "$BH/boxes/p0-a/box.json"
+"$B" cell ls p0-a >/dev/null 2>&1
+check "cell ls of a running box fills the box's record" test "$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['cells'])")" = "['one', 'two']"
 expect_code "stop the box" 0 bento stop p0-a
-check "cell ls of a stopped box: none, without booting it" sh -c "test \"\$('$B' cell ls p0-a --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+check "cell ls of a stopped box: its cells down, without booting it" sh -c "test \"\$('$B' cell ls p0-a --json)\" = '[{\"name\":\"one\",\"dir\":\"/workspace/one\",\"state\":\"down\"},{\"name\":\"two\",\"dir\":\"/workspace/two\",\"state\":\"down\"}]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+check "... in plain text" test "$("$B" cell ls p0-a)" = "one  down  /workspace/one
+two  down  /workspace/two"
 expect_code "cell stop on a stopped box: 0" 0 bento cell stop p0-a one
 check "... without booting it" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 bento start p0-a >/dev/null 2>&1
@@ -504,6 +511,9 @@ check "after a restart: the proxy is published again" test "$(curl -sf -m 10 --r
 check "after a restart: a cell that never used docker has no dockerd" sh -c "'$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/two/' </dev/null >/dev/null && ! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/e2e-stew-k3fq/' </dev/null >/dev/null"
 expect_code "stop the box" 0 bento stop p0-a
 check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
+check "cell ls of a stopped box: cell create and cell rm kept its record" test "$("$B" cell ls p0-a)" = "e2e-stew-k3fq  down  /workspace/e2e-stew-k3fq
+one  down  /workspace/one
+two  down  /workspace/two"
 bento start p0-a >/dev/null 2>&1
 
 section "git"

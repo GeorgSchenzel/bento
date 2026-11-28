@@ -30,11 +30,17 @@ bento cell create <name> <cell> [-e K=V]…   boots the box if it is stopped
 bento cell rm <name> <cell> [--force]    its namespace, docker data, record and dir; without
                                          --force refused while processes or containers run in it
 bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL after 5 s, its dockerd last
-bento cell ls <name> [--json]            never boots the box (a stopped one lists none)
+bento cell ls <name> [--json]            each cell, `up` or `down`; never boots the box
 bento cell ports <name> <cell> [--json]  its declared ports and their URLs; never boots the box
 bento ls [--json]                        a box's state, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 ```
+
+`cell ls` lists a stopped box's cells from its record on the host
+(`box.json`), written at `cell create` and `cell rm`; a running box is asked,
+and the record is brought in line with what it says. `down` only says the
+box is not running: a cell has no stopped state of its own. `--json`:
+`[{"name","dir","state"}]`.
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
 `--no-start`, 123 name exists, 125 any other bento failure; `exec` passes the command's

@@ -153,6 +153,7 @@ pub async fn create(instance: &Instance, name: &str, env: Vec<(String, String)>)
             msb_name,
             ip,
             env,
+            cells: vec![],
             phase: Phase::Creating,
             boot: None,
         };
@@ -735,6 +736,7 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                         msb_name: msb_name.clone(),
                         ip: Ipv4Addr::UNSPECIFIED,
                         env: vec![],
+                        cells: vec![],
                         phase: Phase::Ready,
                         boot: None,
                     });

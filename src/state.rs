@@ -35,6 +35,11 @@ pub struct BoxState {
     pub ip: Ipv4Addr,
     /// `create -e`, for the box's life.
     pub env: Vec<(String, String)>,
+    /// Its cells' names, sorted: written at `cell create` and `cell rm`, and
+    /// brought in line with the box (the truth) whenever `cell ls` finds it
+    /// running. What `cell ls` lists while it is stopped.
+    #[serde(default)]
+    pub cells: Vec<String>,
     pub phase: Phase,
     /// What the last boot applied; None before the first.
     pub boot: Option<Boot>,
@@ -145,14 +150,19 @@ impl Lock {
         Self::take(instance, &format!("box-{name}"))
     }
 
-    /// Whether someone holds a box's lock right now.
-    pub fn box_busy(instance: &Instance, name: &str) -> Result<bool> {
+    /// A box's lock when no one holds it right now.
+    pub fn try_box_lock(instance: &Instance, name: &str) -> Result<Option<Lock>> {
         let file = lock_file(instance, &format!("box-{name}"))?;
         match file.try_lock() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Ok(()) => Ok(Some(Lock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e).context("checking a box lock"),
         }
+    }
+
+    /// Whether someone holds a box's lock right now.
+    pub fn box_busy(instance: &Instance, name: &str) -> Result<bool> {
+        Ok(Self::try_box_lock(instance, name)?.is_none())
     }
 
     /// The instance lock: name and address allocation.
@@ -212,6 +222,7 @@ pub mod tests {
             msb_name: format!("t-{name}"),
             ip,
             env: vec![("A".into(), "b".into())],
+            cells: vec!["c".into()],
             phase: Phase::Ready,
             boot: None,
         }
@@ -231,6 +242,19 @@ pub mod tests {
         let used = used_ips(i).unwrap();
         let range = Loopback::parse("127.77.0.0/24").unwrap();
         assert_eq!(pick_ip(&range, &used), Some(Ipv4Addr::new(127, 77, 0, 2)));
+    }
+
+    #[test]
+    fn a_record_from_before_the_cells_field_loads() {
+        let s = Scratch::new("old-record");
+        let i = &s.0;
+        std::fs::create_dir_all(i.box_dir("a")).unwrap();
+        std::fs::write(
+            record_path(i, "a"),
+            r#"{"name":"a","msb_name":"t-a","ip":"127.77.0.1","env":[],"phase":"ready","boot":null}"#,
+        )
+        .unwrap();
+        assert_eq!(load(i, "a").unwrap().unwrap().cells, Vec::<String>::new());
     }
 
     #[test]

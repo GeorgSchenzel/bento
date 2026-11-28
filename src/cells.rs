@@ -1,8 +1,8 @@
 //! Cells (CELLS.md): light sandboxes inside a box, one per stew, each with
 //! its own dir, network namespace and dockerd. bento-cell
 //! (tools/bento-cell.sh) does the work in the box; this is the CLI's side:
-//! running it and its exit codes. Cells are known only in their box: a
-//! stopped box lists none.
+//! running it and its exit codes. The box is the truth about its cells; the
+//! box's record keeps their names for listing a stopped box.
 
 use anyhow::Result;
 use microsandbox::sandbox::Sandbox;
@@ -14,7 +14,7 @@ use crate::fail::{self, fail};
 use crate::guest::{self, CELL_TOOL};
 use crate::instance::Instance;
 use crate::names;
-use crate::state::Lock;
+use crate::state::{self, BoxState, Lock};
 
 /// Run bento-cell with `args` (`args[1]` is the cell, if any); its exit
 /// codes become bento's.
@@ -48,12 +48,22 @@ pub async fn create(
     env: &[(String, String)],
 ) -> Result<()> {
     names::check_cell(cell)?;
-    let (sb, _st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
+    let (sb, st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
     let kv: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args = vec!["create", cell];
     args.extend(kv.iter().map(String::as_str));
     tool(&sb, box_name, &args).await?;
-    Ok(())
+    note(instance, st, cell, true)
+}
+
+/// The box's record of its cells, after one was made or removed.
+fn note(instance: &Instance, mut st: BoxState, cell: &str, present: bool) -> Result<()> {
+    st.cells.retain(|c| c != cell);
+    if present {
+        st.cells.push(cell.to_string());
+        st.cells.sort();
+    }
+    state::save(instance, &st)
 }
 
 /// `cell rm`: boots the box if it is stopped (the cell's data is on its
@@ -61,13 +71,13 @@ pub async fn create(
 /// stopped.
 pub async fn rm(instance: &Instance, box_name: &str, cell: &str, force: bool) -> Result<()> {
     names::check_cell(cell)?;
-    let (sb, _st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
+    let (sb, st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
     let mut args = vec!["rm", cell];
     if force {
         args.push("--force");
     }
     tool(&sb, box_name, &args).await?;
-    Ok(())
+    note(instance, st, cell, false)
 }
 
 /// `cell stop`: nothing runs in the cells of a stopped box, so there it does
@@ -87,15 +97,20 @@ pub async fn stop(instance: &Instance, box_name: &str, cell: &str) -> Result<()>
 pub struct CellView {
     pub name: String,
     pub dir: String,
-    /// `up`: its box runs.
+    /// `up`: its box runs; `down`: it doesn't (a cell has no state of its own).
     pub state: &'static str,
 }
 
-/// `cell ls`: never boots the box; a stopped box lists none.
+/// `cell ls`: never boots the box. A running box's cells are what it says,
+/// and its record is brought in line with that (unless another command
+/// holds the box's lock: that one writes the record); a stopped box's are
+/// its record's.
 pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
     names::check_box(box_name)?;
-    let Some(sb) = boxes::if_running(instance, box_name).await?.1 else {
-        return Ok(vec![]);
+    let lock = Lock::try_box_lock(instance, box_name)?;
+    let (mut st, sb) = boxes::if_running(instance, box_name).await?;
+    let Some(sb) = sb else {
+        return Ok(views(&st.cells, "down"));
     };
     let out = tool(&sb, box_name, &["ls"]).await?;
     let mut cells: Vec<String> = String::from_utf8_lossy(&out.stdout)
@@ -104,14 +119,22 @@ pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
         .map(str::to_string)
         .collect();
     cells.sort();
-    Ok(cells
-        .into_iter()
+    if lock.is_some() && cells != st.cells {
+        st.cells.clone_from(&cells);
+        state::save(instance, &st)?;
+    }
+    Ok(views(&cells, "up"))
+}
+
+fn views(cells: &[String], state: &'static str) -> Vec<CellView> {
+    cells
+        .iter()
         .map(|name| CellView {
-            dir: guest::cell_dir(&name),
-            name,
-            state: "up",
+            name: name.clone(),
+            dir: guest::cell_dir(name),
+            state,
         })
-        .collect())
+        .collect()
 }
 
 /// A port a cell declares, with its URL through the box's proxy (as

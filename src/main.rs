@@ -584,6 +584,7 @@ mod tests {
             msb_name: "bento-b".into(),
             ip: std::net::Ipv4Addr::new(127, 77, 0, 1),
             env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
+            cells: vec![],
             phase: state::Phase::Ready,
             boot: Some(state::Boot {
                 env: vec![
@@ -624,6 +625,7 @@ mod tests {
             msb_name: "bento-b".into(),
             ip: std::net::Ipv4Addr::new(127, 77, 0, 1),
             env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
+            cells: vec![],
             phase: state::Phase::Ready,
             boot: Some(state::Boot {
                 env: vec![("PATH".into(), "/p".into())],
