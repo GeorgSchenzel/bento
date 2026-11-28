@@ -596,7 +596,8 @@ async fn exists(sb: &Sandbox, guest_path: &str) -> Result<bool> {
     Ok(out.code == 0)
 }
 
-/// A `copy` entry: the host file or dir, replacing the guest path.
+/// A `copy` entry: the host file or dir (its links followed), replacing the
+/// guest path. A dangling link or a loop fails before the box is touched.
 async fn copy_in(
     sb: &Sandbox,
     host: &Path,
@@ -605,10 +606,10 @@ async fn copy_in(
 ) -> Result<()> {
     let dir = crate::copy::parent_of(guest_path);
     let name = crate::copy::base_name(guest_path);
-    let host = host.to_path_buf();
-    let n = name.clone();
+    let items = crate::copy::tree(host, &name)
+        .map_err(|e| fail(fail::OTHER, format!("copy: {e:#}")))?;
     exec::script_with_input(sb, guest::COPY_IN, &[&dir, &name], env, move |w| {
-        crate::copy::write_archive_following_top(&host, &n, w)
+        crate::copy::write_archive(&items, w)
     })
     .await?
     .check(&format!("copying {guest_path} in"))

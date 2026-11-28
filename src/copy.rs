@@ -1,11 +1,12 @@
-//! `copy` entries: a tar archive of a host file or dir, extracted in the box.
+//! `copy` entries: a tar archive of a host file or dir (its links followed),
+//! extracted in the box.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 
 /// The last component, ignoring trailing slashes and a trailing `/.`.
 pub fn base_name(p: &str) -> String {
@@ -26,22 +27,66 @@ pub fn parent_of(p: &str) -> String {
     }
 }
 
-/// Write an archive of host path `src` (not following its links) with its
-/// top entry named `name`. Owners are root, as everything bento writes in
-/// the box.
-fn write_archive(src: &Path, name: &str, out: impl Write) -> Result<()> {
-    let mut b = tar::Builder::new(out);
-    b.follow_symlinks(false);
-    add_tree(&mut b, src, Path::new(name))?;
-    b.finish().context("writing the archive")?;
+/// One entry of a `copy` archive: a host path (links followed) and its
+/// name in the archive.
+pub struct Item {
+    path: PathBuf,
+    rel: PathBuf,
+    meta: fs::Metadata,
+}
+
+/// What an archive of host path `src` holds, its top entry named `name`.
+/// Every link is followed, the top one and those inside, so the box gets
+/// regular files and dirs: the host's links (home-manager's into its nix
+/// store) would dangle there. A dangling link or a link loop fails, naming
+/// the path. Walked in full before anything goes to the box.
+pub fn tree(src: &Path, name: &str) -> Result<Vec<Item>> {
+    let mut out = vec![];
+    walk(src, Path::new(name), &mut vec![], &mut out)?;
+    Ok(out)
+}
+
+/// `dirs`: (device, inode) of the dirs above `path`, to tell a loop.
+fn walk(path: &Path, rel: &Path, dirs: &mut Vec<(u64, u64)>, out: &mut Vec<Item>) -> Result<()> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("{}: a link loop", path.display())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound && fs::symlink_metadata(path).is_ok() => {
+            bail!("{}: a dangling link", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
+    };
+    let id = (meta.dev(), meta.ino());
+    if meta.is_dir() && dirs.contains(&id) {
+        bail!("{}: a link loop", path.display());
+    }
+    let is_dir = meta.is_dir();
+    out.push(Item {
+        path: path.to_path_buf(),
+        rel: rel.to_path_buf(),
+        meta,
+    });
+    if is_dir {
+        dirs.push(id);
+        for child in sorted_dir(path)? {
+            walk(&child, &rel.join(child.file_name().unwrap()), dirs, out)?;
+        }
+        dirs.pop();
+    }
     Ok(())
 }
 
-/// Like write_archive, but the top entry is `src`'s target when it is a link
-/// (for `copy` entries: home-manager's files are links into its store).
-pub fn write_archive_following_top(src: &Path, name: &str, out: impl Write) -> Result<()> {
-    let real = fs::canonicalize(src).with_context(|| format!("{}", src.display()))?;
-    write_archive(&real, name, out)
+/// Write the archive of `tree`'s items. Owners are root, as everything bento
+/// writes in the box.
+pub fn write_archive(items: &[Item], out: impl Write) -> Result<()> {
+    let mut b = tar::Builder::new(out);
+    for item in items {
+        add(&mut b, item)?;
+    }
+    b.finish().context("writing the archive")?;
+    Ok(())
 }
 
 fn sorted_dir(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -53,8 +98,8 @@ fn sorted_dir(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(v)
 }
 
-fn add_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("{}", path.display()))?;
+fn add<W: Write>(b: &mut tar::Builder<W>, item: &Item) -> Result<()> {
+    let (path, rel, meta) = (&item.path, &item.rel, &item.meta);
     let mut h = tar::Header::new_gnu();
     h.set_uid(0);
     h.set_gid(0);
@@ -70,15 +115,6 @@ fn add_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Resul
         h.set_entry_type(tar::EntryType::Directory);
         h.set_size(0);
         b.append_data(&mut h, rel, std::io::empty())?;
-        for child in sorted_dir(path)? {
-            let child_rel = rel.join(child.file_name().unwrap());
-            add_tree(b, &child, &child_rel)?;
-        }
-    } else if ft.is_symlink() {
-        let target = fs::read_link(path)?;
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_size(0);
-        b.append_link(&mut h, rel, target)?;
     } else if ft.is_file() {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_size(meta.len());
@@ -86,7 +122,7 @@ fn add_tree<W: Write>(b: &mut tar::Builder<W>, path: &Path, rel: &Path) -> Resul
         b.append_data(&mut h, rel, f)?;
     } else {
         eprintln!(
-            "bento: warning: {}: not a file, dir or link, skipped",
+            "bento: warning: {}: not a file or dir, skipped",
             path.display()
         );
     }
@@ -108,38 +144,90 @@ mod tests {
         assert_eq!(base_name("/a/b/."), "b");
     }
 
-    #[test]
-    fn archives_keep_links_modes_and_root() {
-        let d = std::env::temp_dir().join(format!("bento-copy-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let src = d.join("src");
-        fs::create_dir_all(src.join("sub")).unwrap();
-        fs::write(src.join("a"), "A").unwrap();
-        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
-        symlink("../a", src.join("sub/l")).unwrap();
-        symlink(&src, d.join("link")).unwrap();
-        let mut buf = vec![];
-        write_archive_following_top(&d.join("link"), "tree", &mut buf).unwrap();
+    /// (path, mode, content, is a dir) of each entry, in order.
+    fn entries(buf: &[u8]) -> Vec<(String, u32, String, bool)> {
         let mut got = vec![];
-        for e in tar::Archive::new(&buf[..]).entries().unwrap() {
+        for e in tar::Archive::new(buf).entries().unwrap() {
             let mut e = e.unwrap();
             let h = e.header().clone();
             assert_eq!((h.uid().unwrap(), h.gid().unwrap()), (0, 0));
             let path = e.path().unwrap().to_string_lossy().into_owned();
+            let path = path.trim_end_matches('/').to_string();
             let mut data = String::new();
             e.read_to_string(&mut data).unwrap();
-            let link = e
-                .link_name()
-                .unwrap()
-                .map(|l| l.to_string_lossy().into_owned());
-            got.push((path, h.mode().unwrap() & 0o777, data, link));
+            let dir = h.entry_type() == tar::EntryType::Directory;
+            assert!(matches!(
+                h.entry_type(),
+                tar::EntryType::Regular | tar::EntryType::Directory
+            ));
+            got.push((path, h.mode().unwrap() & 0o777, data, dir));
         }
-        let find = |p: &str| got.iter().find(|g| g.0.trim_end_matches('/') == p).unwrap();
+        got
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bento-copy-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src/sub")).unwrap();
+        d
+    }
+
+    fn archive(src: &Path) -> Result<Vec<u8>> {
+        let mut buf = vec![];
+        write_archive(&tree(src, "tree")?, &mut buf)?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn archives_follow_every_link_and_keep_modes() {
+        let d = scratch("links");
+        let src = d.join("src");
+        fs::write(src.join("a"), "A").unwrap();
+        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        // outside the tree, as home-manager's links into its store
+        fs::create_dir_all(d.join("store/dir")).unwrap();
+        fs::write(d.join("store/file"), "F").unwrap();
+        fs::write(d.join("store/dir/inner"), "I").unwrap();
+        symlink("../a", src.join("sub/to-file")).unwrap();
+        symlink(d.join("store/file"), src.join("abs-file")).unwrap();
+        symlink(d.join("store/dir"), src.join("sub/to-dir")).unwrap();
+        // the top link too
+        symlink(&src, d.join("link")).unwrap();
+        let got = entries(&archive(&d.join("link")).unwrap());
+        let find = |p: &str| got.iter().find(|g| g.0 == p).unwrap_or_else(|| panic!("{p}: {got:?}"));
+        assert!(find("tree").3);
         assert_eq!(find("tree/a").1, 0o755);
         assert_eq!(find("tree/a").2, "A");
-        // links inside are kept as links; only the top one is followed
-        assert_eq!(find("tree/sub/l").3.as_deref(), Some("../a"));
-        assert_eq!(got.len(), 4);
+        assert_eq!(find("tree/sub/to-file").2, "A");
+        assert_eq!(find("tree/abs-file").2, "F");
+        assert!(find("tree/sub/to-dir").3);
+        assert_eq!(find("tree/sub/to-dir/inner").2, "I");
+        assert_eq!(got.len(), 7);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_dangling_link_fails_naming_it() {
+        let d = scratch("dangling");
+        symlink(d.join("nowhere"), d.join("src/sub/gone")).unwrap();
+        let err = format!("{:#}", archive(&d.join("src")).err().unwrap());
+        assert!(err.contains("src/sub/gone: a dangling link"), "{err}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_loop_fails_naming_it() {
+        let d = scratch("loop");
+        // a link to a dir above it
+        symlink("..", d.join("src/sub/up")).unwrap();
+        let err = format!("{:#}", archive(&d.join("src")).err().unwrap());
+        assert!(err.contains("src/sub/up: a link loop"), "{err}");
+        fs::remove_file(d.join("src/sub/up")).unwrap();
+        // links that lead to each other
+        symlink("b", d.join("src/a")).unwrap();
+        symlink("a", d.join("src/b")).unwrap();
+        let err = format!("{:#}", archive(&d.join("src")).err().unwrap());
+        assert!(err.contains("src/a: a link loop"), "{err}");
         fs::remove_dir_all(&d).unwrap();
     }
 }

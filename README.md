@@ -145,6 +145,14 @@ this config alone. Every exec gets each claude account's token as
 opencode key as `OPENCODE_KEY_<ID>`, read from their files on the host at that
 exec.
 
+`copy` entries (`{guest, host, if_missing}`) put a copy of a host file or
+dir in the box at each boot (with `if_missing: true` only when the guest path
+is missing). Every link is followed, the host path itself and each link
+inside it: the box gets what a link points to as a regular file or dir
+(home-manager's files are links into the host's nix store, which would
+dangle in the box). A dangling link or a link loop fails the copy, and so
+the boot, naming the path.
+
 A running box keeps what its boot applied: `bento restart` applies a changed
 config (bento doesn't track whether it changed).
 

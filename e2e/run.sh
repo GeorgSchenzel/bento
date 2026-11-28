@@ -110,6 +110,12 @@ mkdir -p "$H/ro"
 echo ro-content >"$H/ro/file"
 echo copy-1 >"$H/copy.txt"
 echo keep-1 >"$H/keep.txt"
+# a copied dir with links inside, one to a file and one to a dir outside it
+rm -rf "$H/copydir" && mkdir -p "$H/copydir" "$H/linked/d"
+echo linked-1 >"$H/linked/f"
+echo linked-d >"$H/linked/d/inner"
+ln -s "$H/linked/f" "$H/copydir/f"
+ln -s "$H/linked/d" "$H/copydir/d"
 printf 'secret-1\n' >"$H/secret"
 GH_TOKEN_FILE=${E2E_GITHUB_TOKEN:-$HOME/.config/bento/secrets/github}
 GL_TOKEN_FILE=${E2E_GITLAB_TOKEN:-$HOME/.config/bento/secrets/gitlab}
@@ -161,6 +167,7 @@ ${2:-}
 copy:
   - {guest: /etc/e2e-copy, host: $H/copy.txt}
   - {guest: /etc/e2e-keep, host: $H/keep.txt, if_missing: true}
+  - {guest: /etc/e2e-copydir, host: $H/copydir}
 $A_COPY
 env:
   E2E_ENV: one
@@ -276,6 +283,8 @@ expect_code "files: a single file is not writable" 1 bx p0-a -- sh -c "echo x > 
 expect_code "files: not writable" 1 bx p0-a -- sh -c "echo x > $HOME/.config/e2e-ro/file || exit 1"
 check "copy: copied in" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-1
 check "copy if_missing: copied in" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-1
+check "copy: links inside a dir are followed" test "$(out_of p0-a -- sh -c 'test ! -L /etc/e2e-copydir/f && test ! -L /etc/e2e-copydir/d && cat /etc/e2e-copydir/f /etc/e2e-copydir/d/inner')" = "linked-1
+linked-d"
 check "tools: on PATH" sh -c "'$B' exec p0-a -- hello </dev/null | grep -q 'Hello, world'"
 if [ "${E2E_AGENTS:-}" = 1 ]; then
   check "the presets' account and key variables" bx p0-a -- sh -c "test -n \"\$CLAUDE_ACCOUNT_E2E_TOKEN\" && test -n \"\$$OPENCODE_KEY_VAR\""
