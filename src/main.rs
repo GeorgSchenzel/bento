@@ -47,7 +47,7 @@ enum Command {
     /// Remove a box: its sandbox, its data disk, then its record
     Rm {
         name: String,
-        /// A missing box is fine; a step that fails is a warning
+        /// A missing box is fine
         #[arg(long)]
         force: bool,
     },

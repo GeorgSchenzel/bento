@@ -25,8 +25,8 @@ bento restart <name>                     stop + start: applies a changed config
 bento stop <name>                        each cell stops (its dockerd stops its containers), then
                                          processes get SIGHUP, then SIGKILL after 5 s
 bento rm <name> [--force]                the box, its data disk (every cell's dir: pushed or not) and
-                                         its record, that last: an interrupted rm is run again; --force:
-                                         a missing box is fine, a step that fails is a warning
+                                         its record, that last: an rm that was interrupted or failed
+                                         is run again; --force: a missing box is fine
 bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
 bento enter <name> [--cell <cell>] [--no-start] [-w dir]   bash in the box or the cell
 bento cell create <name> <cell> [-e K=V]…   boots the box if it is stopped

@@ -606,45 +606,19 @@ pub async fn stop(instance: &Instance, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `rm`: the box's sandbox, its disk, then its record, so an interrupted
-/// `rm` is run again. With `force`, a missing box is fine and a step that
-/// fails is a warning (the next step is taken).
+/// `rm`: the box's sandbox, its disk, then its record, so an `rm` that was
+/// interrupted or failed is run again. A step that fails ends it: the disk is
+/// never deleted under a sandbox that may still run. With `force` a missing
+/// box is fine.
 pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
     names::check_box(name)?;
     let _lock = Lock::box_lock(instance, name)?;
-    let dir = instance.box_dir(name);
-    let st = match state::load(instance, name) {
-        Ok(Some(st)) => st,
-        Ok(None) if force => return Ok(()),
-        Ok(None) => return Err(fail::no_box(name)),
-        // bento writes it whole: a record it can't read is another version's
-        Err(e) if force => {
-            eprintln!("bento: warning: {e:#}; its sandbox, if any, stays");
-            return state::remove_dir(&dir);
-        }
-        Err(e) => {
-            return Err(fail(
-                fail::OTHER,
-                format!("{e:#}; `bento rm --force {name}` removes its dir anyway"),
-            ))
-        }
+    let Some(st) = state::load(instance, name)? else {
+        return if force { Ok(()) } else { Err(fail::no_box(name)) };
     };
-    let step = |res: Result<()>| -> Result<()> {
-        match res {
-            Err(e) if force => {
-                eprintln!("bento: warning: {e:#}");
-                Ok(())
-            }
-            Err(e) => Err(fail(
-                fail::OTHER,
-                format!("{e:#} (run it again, or `bento rm --force {name}` to go on past it)"),
-            )),
-            ok => ok,
-        }
-    };
-    step(remove_sandbox(&st).await)?;
-    step(state::remove_file(&st.disk(instance)))?;
-    state::remove_dir(&dir)
+    remove_sandbox(&st).await?;
+    state::remove_file(&st.disk(instance))?;
+    state::remove_dir(&instance.box_dir(name))
 }
 
 /// A box's sandbox, stopped first as at `stop`.
@@ -762,12 +736,10 @@ mod tests {
         std::fs::create_dir_all(inst.box_dir("x")).unwrap();
         assert_eq!(code(rt.block_on(rm(&inst, "x", false))), Some(fail::NO_BOX));
         assert!(rt.block_on(ls(&inst)).unwrap().is_empty());
-        // a record bento can't read: only --force removes it
+        // a record bento can't read: nothing is removed
         std::fs::write(state::record_path(&inst, "x"), "{").unwrap();
-        assert_eq!(code(rt.block_on(rm(&inst, "x", false))), Some(fail::OTHER));
+        assert_eq!(code(rt.block_on(rm(&inst, "x", true))), Some(fail::OTHER));
         assert!(inst.box_dir("x").exists());
-        assert_eq!(code(rt.block_on(rm(&inst, "x", true))), None);
-        assert!(!inst.box_dir("x").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
