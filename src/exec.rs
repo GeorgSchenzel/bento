@@ -137,12 +137,20 @@ pub struct Command {
     pub cell: Option<String>,
 }
 
-/// The program and arguments that run a caller's command through bento-run,
-/// in a cell's network namespace when it has one (`nsenter --net` execs
-/// bento-run in place: same process, same exit codes).
+/// Moves itself into the cgroup `$1`, then execs the rest.
+const INTO_CGROUP: &str = r#"echo $$ >"$1/cgroup.procs" || exit 125; shift; exec "$@""#;
+
+/// The program and arguments that run a caller's command through bento-run;
+/// with a cell, in the cell's cgroup and network namespace (bash and
+/// `nsenter --net` exec bento-run in place: same process, same exit codes).
 pub fn program(cmd: &Command) -> (&'static str, Vec<String>) {
     let mut argv = match &cmd.cell {
         Some(cell) => vec![
+            "-c".to_string(),
+            INTO_CGROUP.to_string(),
+            "bash".to_string(),
+            guest::cell_cgroup(cell),
+            NSENTER.to_string(),
             format!("--net={}", guest::cell_netns(cell)),
             "--".to_string(),
             RUN.to_string(),
@@ -151,7 +159,7 @@ pub fn program(cmd: &Command) -> (&'static str, Vec<String>) {
     };
     argv.push(cmd.cwd.clone());
     argv.extend(cmd.argv.iter().cloned());
-    (if cmd.cell.is_some() { NSENTER } else { RUN }, argv)
+    (if cmd.cell.is_some() { BASH } else { RUN }, argv)
 }
 
 /// The exit code `bento exec` returns for the command's code as msb
@@ -358,10 +366,12 @@ mod tests {
         );
         cmd.cell = Some("c1".into());
         let (prog, argv) = program(&cmd);
-        assert_eq!(prog, NSENTER);
+        assert_eq!(prog, BASH);
         assert_eq!(
-            argv,
+            argv[3..],
             [
+                "/sys/fs/cgroup/cell-c1/user",
+                NSENTER,
                 "--net=/var/run/netns/c1",
                 "--",
                 RUN,
@@ -370,6 +380,23 @@ mod tests {
                 "-l"
             ]
         );
+        // into the cgroup, then the rest in place, its exit code as it is
+        let d = std::env::temp_dir().join(format!("bento-cg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let run = |dir: &std::path::Path| {
+            std::process::Command::new("bash")
+                .args(&argv[..3])
+                .arg(dir)
+                .args(["sh", "-c", "echo $$; exit 3"])
+                .output()
+                .unwrap()
+        };
+        let out = run(&d);
+        assert_eq!(out.status.code(), Some(3));
+        let pid = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("cgroup.procs")).unwrap(), pid);
+        assert_eq!(run(&d.join("missing")).status.code(), Some(125));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -372,6 +372,7 @@ check "exec --cell: the cell's dir" test "$(cell_out p0-a one -- pwd)" = /worksp
 check "exec --cell -w relative: under the cell's dir" sh -c "'$B' exec p0-a --cell one -- mkdir -p sub </dev/null && test \"\$('$B' exec p0-a --cell one -w sub -- pwd </dev/null)\" = /workspace/one/sub"
 check "exec --cell: env of the box, the cell, then -e" test "$(cell_out p0-a one -e E2E_ENV=x -- sh -c 'echo $E2E_ENV $CELLVAR $BENTO_CELL $DOCKER_HOST')" = "x c1 one unix:///var/run/cells/one/docker.sock"
 check "exec --cell: the cell's own network namespace" sh -c "test \"\$('$B' exec p0-a --cell one -- readlink /proc/self/ns/net </dev/null)\" != \"\$('$B' exec p0-a -- readlink /proc/self/ns/net </dev/null)\""
+check "exec --cell: the cell's own cgroup" test "$(cell_out p0-a one -- cat /proc/self/cgroup)" = 0::/cell-one/user
 check "enter --cell: bash in the cell's dir" sh -c "printf 'echo in-\$BENTO_CELL-\$PWD\nexit\n' | script -qec '$B enter p0-a --cell two' /dev/null | grep -q in-two-/workspace/two"
 expect_code "exec without --cell: the box's own namespace, as before" 0 bx p0-a -- sh -c 'test -z "$BENTO_CELL" && test "$(pwd)" = /workspace'
 for c in one two; do
@@ -456,8 +457,10 @@ two  down  /workspace/two"
 expect_code "cell stop on a stopped box: 0" 0 bento cell stop p0-a one
 check "... without booting it" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
 bento start p0-a >/dev/null 2>&1
-# rm: everything of one goes, two stays
+# rm: everything of one goes, two stays; right after a boot, while one's
+# dockerd may still be starting
 expect_code "cell rm --force" 0 bento cell rm p0-a one --force
+check "... its dockerd too" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null"
 check "... its dir, record, docker data and namespace are gone" sh -c "'$B' exec p0-a -- sh -c 'test ! -e /workspace/one && test ! -e /bento/data/cells/one && test ! -e /var/run/netns/one && test ! -e /var/run/cells/one' </dev/null"
 check "... cell ls shows two only" test "$("$B" cell ls p0-a)" = "two  up  /workspace/two"
 check "... two still serves" test "$(cell_out p0-a two -- curl -sS -m 10 --retry 10 --retry-all-errors http://127.0.0.1:8080/)" = served-by-two

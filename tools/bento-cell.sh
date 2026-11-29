@@ -7,7 +7,7 @@
 #                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
 #   bento-cell up <cell>              (re)make its namespace, veth and docker socket
-#   bento-cell env <cell>             make sure it's up, print its env (K=V\0…)
+#   bento-cell env <cell>             make sure it's up (its cgroup too), print its env (K=V\0…)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
@@ -23,12 +23,16 @@
 # /var/run/cells/<cell>/docker.sock (bento-dockerd, one for every cell of the
 # box, told of new and removed cells by SIGHUP). /var/run is a tmpfs made
 # at each boot (guest.rs), so namespaces, sockets and pids never outlive one.
+# Its processes are in cgroups under /sys/fs/cgroup/cell-<cell>: its own
+# (what `exec --cell` starts, which bento puts in `user`) and each of its
+# containers' (its dockerd's --cgroup-parent); its dockerd is in none.
 set -euo pipefail
 export PATH=/nix/var/nix/gcroots/bento/tools/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 
 CELLS=/bento/data/cells
 RUN=/var/run/cells
 NETNS=/var/run/netns
+CG=/sys/fs/cgroup
 WS=/workspace
 # the in-box resolver and the proxy's in-box address, on a dummy interface
 # every cell reaches through its default route; outside 172.16/12 (msb's
@@ -180,7 +184,12 @@ up() {
   fi
 }
 
-# Every process in cell $1's network namespace.
+# The cell's own processes (not its containers, which its dockerd stops).
+user_pids() { cat "$CG/cell-$1/user/cgroup.procs" 2>/dev/null || true; }
+
+# Every process in cell $1's network namespace: once its dockerd is down,
+# what is left of its docker there (a dockerd that was still starting, so
+# without its pidfile; what a killed one left).
 netns_pids() {
   [ -e "$NETNS/$1" ] || return 0
   local want p
@@ -190,23 +199,14 @@ netns_pids() {
   done
 }
 
-# Whether process $1 is cell $2's docker: its dockerd and what it runs for its
-# containers (containerd, the shims and docker-proxy live in the cell's
-# namespace), and its containers, which live in its cgroup parent /cell-<cell>
-# (most in their own namespaces, but one with --network host in the cell's).
-is_docker() {
-  case $(cat "/proc/$1/comm" 2>/dev/null) in
-    dockerd | containerd | containerd-shim* | docker-proxy | runc | docker-init) return 0 ;;
-  esac
-  grep -qE "^0::/cell-$2(/|\$)" "/proc/$1/cgroup" 2>/dev/null
-}
-
-# Processes of the cell's own: everything but its docker, whose containers
-# its dockerd stops.
-user_pids() {
-  local p
-  for p in $(netns_pids "$1"); do
-    if ! is_docker "$p" "$1"; then echo "$p"; fi
+# Kill everything in cgroup $1 and wait until it is empty.
+kill_cgroup() {
+  local i
+  [ -f "$1/cgroup.kill" ] || return 0
+  echo 1 >"$1/cgroup.kill" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do
+    grep -qx 'populated 0' "$1/cgroup.events" 2>/dev/null && return 0
+    sleep 0.1
   done
 }
 
@@ -219,12 +219,10 @@ stop() {
     # shellcheck disable=SC2086
     kill -CONT $pids 2>/dev/null || true
     for ((i = 0; i < 50; i++)); do
-      pids=$(user_pids "$c")
-      [ -z "$pids" ] && break
+      [ -z "$(user_pids "$c")" ] && break
       sleep 0.1
     done
-    # shellcheck disable=SC2086
-    if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
+    kill_cgroup "$CG/cell-$c/user"
   fi
   # its dockerd last: SIGTERM stops its containers and its containerd
   pidf=$RUN/$c/docker.pid
@@ -236,13 +234,11 @@ stop() {
     done
     if alive "$pidf"; then kill -KILL "$(cat "$pidf")" 2>/dev/null || true; fi
   fi
-  # whatever is left: in the namespace, and in the containers' cgroup
+  # whatever is left: in its namespace, and in its cgroups
   pids=$(netns_pids "$c")
   # shellcheck disable=SC2086
   if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
-  if [ -f "/sys/fs/cgroup/cell-$c/cgroup.kill" ]; then
-    echo 1 >"/sys/fs/cgroup/cell-$c/cgroup.kill" 2>/dev/null || true
-  fi
+  kill_cgroup "$CG/cell-$c"
 }
 
 # Everything of a cell, its record first (a cell half removed is no cell).
@@ -256,8 +252,8 @@ remove() {
     while read -r m; do umount -l "$m" 2>/dev/null || true; done
   if [ -e "$NETNS/$c" ]; then ip netns del "$c" || true; fi
   if [ -n "$n" ]; then ip link del "vcell$n" 2>/dev/null || true; fi
-  if [ -d "/sys/fs/cgroup/cell-$c" ]; then
-    find "/sys/fs/cgroup/cell-$c" -depth -type d -exec rmdir {} + 2>/dev/null || true
+  if [ -d "$CG/cell-$c" ]; then
+    find "$CG/cell-$c" -depth -type d -exec rmdir {} + 2>/dev/null || true
   fi
   rm -rf "${RUN:?}/$c" "${CELLS:?}/$c" "${WS:?}/$c"
   # its socket goes from bento-dockerd
@@ -315,6 +311,7 @@ case $cmd in
       need "$1"
       up "$1"
     fi
+    mkdir -p "$CG/cell-$1/user"
     cat "$CELLS/$1/env"
     ;;
   stop)

@@ -50,6 +50,13 @@ pub fn cell_netns(cell: &str) -> String {
     format!("/var/run/netns/{cell}")
 }
 
+/// The cgroup of a cell's own processes: `exec --cell` puts its command
+/// there, and what that starts stays (bento-cell makes it; its containers
+/// have their own cgroups beside it, under `/cell-<cell>`).
+pub fn cell_cgroup(cell: &str) -> String {
+    format!("/sys/fs/cgroup/cell-{cell}/user")
+}
+
 /// A cell's DOCKER_HOST (bento-dockerd listens there).
 pub fn cell_docker_host(cell: &str) -> String {
     format!("unix:///var/run/cells/{cell}/docker.sock")
