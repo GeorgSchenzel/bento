@@ -58,7 +58,8 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 - **nix**: each box owns its store, on its data disk (`/bento/data/nix`, bound
   over `/nix`), seeded at its first boot from the image's own `/nix`, and runs
   `nix-daemon` for it. Every boot builds what changed in the box: the embedded
-  tools (`tools/flake.nix`, what bento itself needs in a box; the first boot
+  tools (`tools/flake.nix`, what bento itself needs in a box, by
+  `tools/bootstrap.sh`; the first boot
   downloads about 1 GB, the store starts at about 3 GB) and each config tool
   (`tools:`, refs the box can fetch, never a host path), each with its GC root;
   a tool removed from the config loses its root at the next boot. Nothing is

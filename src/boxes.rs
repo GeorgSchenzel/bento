@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::config::{self, Config};
 use crate::exec;
 use crate::fail::{self, fail};
-use crate::guest::{self, BootInput};
+use crate::guest;
 use crate::instance::Instance;
 use crate::names;
 use crate::state::{self, BoxState, Lock};
@@ -26,7 +26,7 @@ const BOX_SPEC_VERSION: &str = "box-v5.0";
 /// Image of every box, pinned by its platform's manifest digest (msb 0.8
 /// checks a pinned digest against the platform manifest it pulls, so the
 /// multi-arch index digest, sha256:ff480dbb…, never matches). The box's store
-/// starts as a copy of its `/nix` (guest::BOOTSTRAP); bump it deliberately:
+/// starts as a copy of its `/nix` (tools/bootstrap.sh); bump it deliberately:
 /// a box's existing store keeps the old image's nix.
 #[cfg(target_arch = "x86_64")]
 pub const IMAGE: &str =
@@ -439,34 +439,51 @@ fn git_identity() -> Option<(String, String)> {
 /// Whether the box has booted: msb finds what `init` links last
 /// (guest::BOOTED).
 async fn initialized(sb: &Sandbox) -> bool {
-    sb.exec(format!("{}/true", guest::BOOTED), [""; 0])
-        .await
-        .is_ok()
+    let probe = format!("{}/true", guest::BOOTED);
+    exec::tool(sb, &[&probe], &[], None, false).await.is_ok()
 }
 
-/// The box's own nix (guest::BOOTSTRAP), with the tools flake's files
-/// written for it; its progress goes to stderr as it happens.
+/// Run a script of the tools flake (tools/, written to guest::FLAKE_DIR)
+/// with `bash`; `live` and `stdin` as exec::tool's. Fails unless it exits 0.
+async fn script(
+    sb: &Sandbox,
+    bash: &str,
+    name: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    stdin: Option<Vec<u8>>,
+    live: bool,
+) -> Result<()> {
+    let path = format!("{}/{name}", guest::FLAKE_DIR);
+    let mut argv = vec![bash, &path];
+    argv.extend(args);
+    exec::tool(sb, &argv, env, stdin, live)
+        .await
+        .and_then(|out| out.check(name))
+        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
+    Ok(())
+}
+
+/// The box's own nix (tools/bootstrap.sh, run by the image's bash), with the
+/// tools flake's files written for it; its progress goes to stderr as it
+/// happens.
 async fn bootstrap(config: &Config, sb: &Sandbox) -> Result<()> {
-    sb.shell(format!("mkdir -p {}", guest::FLAKE_DIR)).await?;
+    let mkdir = format!("{}/mkdir", guest::IMAGE_BIN);
+    exec::tool(sb, &[&mkdir, "-p", guest::FLAKE_DIR], &[], None, false)
+        .await?
+        .check("preparing the box")?;
     for (name, content) in guest::FLAKE_FILES {
         sb.fs()
             .write(&format!("{}/{name}", guest::FLAKE_DIR), *content)
             .await?;
     }
-    let mut args = vec![guest::tools_hash()];
+    let hash = guest::tools_hash();
+    let mut args = vec![hash.as_str()];
     for (name, flake) in &config.tools {
-        args.extend([name.clone(), flake.clone()]);
+        args.extend([name.as_str(), flake.as_str()]);
     }
-    let args: Vec<String> = args.iter().map(|a| util::sh_quote(a)).collect();
-    let script = format!(
-        "exec {} -c {} bash {}",
-        guest::IMAGE_BASH,
-        util::sh_quote(guest::BOOTSTRAP),
-        args.join(" ")
-    );
-    util::run_streamed(sb, "preparing the box's nix", script)
-        .await
-        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))
+    let bash = format!("{}/bash", guest::IMAGE_BIN);
+    script(sb, &bash, "bootstrap.sh", &args, &[], None, true).await
 }
 
 /// Everything bento does in a freshly booted box, before anything else runs.
@@ -475,24 +492,18 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     let home = &instance.user_home;
     let own = guest::own_env(config, &st.name, home);
     let env = guest::merge_env(&[&own, &config.env]);
-    let input = BootInput {
-        config,
-        home,
-        identity: git_identity(),
-    };
-    exec::script(sb, &guest::boot_script(&input), &[], &env)
-        .await?
-        .check("booting the box")
-        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
+    let identity = git_identity();
+    let identity = identity.as_ref().map(|(n, e)| (n.as_str(), e.as_str()));
+    let args = guest::boot_args(config, home, identity);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    script(sb, guest::BASH, "boot.sh", &args, &env, None, false).await?;
     git_tokens(config, sb).await?;
     for e in &config.copy {
-        if e.if_missing && exists(sb, &e.guest).await? {
-            continue;
-        }
-        copy_in(sb, &e.host, &e.guest, &env).await?;
+        copy_in(sb, e, &env).await?;
     }
-    let mark = format!("ln -sfn {}/bin {}", guest::TOOLS, guest::BOOTED);
-    exec::script(sb, &mark, &[], &env)
+    // booted: from here on the box has guest::BOOTED
+    let bin = format!("{}/bin", guest::TOOLS);
+    exec::tool(sb, &[&format!("{bin}/ln"), "-sfn", &bin, guest::BOOTED], &[], None, false)
         .await?
         .check("booting the box")?;
     st.host_dns = util::host_dns();
@@ -527,31 +538,21 @@ async fn git_tokens(config: &Config, sb: &Sandbox) -> Result<()> {
     Ok(())
 }
 
-/// Whether a guest path exists (a dangling link counts).
-async fn exists(sb: &Sandbox, guest_path: &str) -> Result<bool> {
-    let out = exec::script(sb, r#"[ -e "$1" ] || [ -L "$1" ]"#, &[guest_path], &[]).await?;
-    Ok(out.code == 0)
-}
-
 /// A `copy` entry: the host file or dir (its links followed), replacing the
-/// guest path. A dangling link or a loop fails before the box is touched.
-async fn copy_in(
-    sb: &Sandbox,
-    host: &Path,
-    guest_path: &str,
-    env: &[(String, String)],
-) -> Result<()> {
-    let dir = crate::copy::parent_of(guest_path);
-    let name = crate::copy::base_name(guest_path);
-    let items =
-        crate::copy::tree(host, &name).map_err(|e| fail(fail::OTHER, format!("copy: {e:#}")))?;
-    exec::script_with_input(sb, guest::COPY_IN, &[&dir, &name], env, move |w| {
-        crate::copy::write_archive(&items, w)
-    })
-    .await?
-    .check(&format!("copying {guest_path} in"))
-    .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
-    Ok(())
+/// guest path (tools/copy-in.sh; with `if_missing`, only when there is none).
+/// A dangling link or a loop fails before the box is touched.
+async fn copy_in(sb: &Sandbox, e: &config::Entry, env: &[(String, String)]) -> Result<()> {
+    let dir = crate::copy::parent_of(&e.guest);
+    let name = crate::copy::base_name(&e.guest);
+    let mut archive = vec![];
+    crate::copy::tree(&e.host, &name)
+        .and_then(|items| crate::copy::write_archive(&items, &mut archive))
+        .map_err(|e| fail(fail::OTHER, format!("copy: {e:#}")))?;
+    let mut args = vec![dir.as_str(), name.as_str()];
+    if e.if_missing {
+        args.push("if-missing");
+    }
+    script(sb, guest::BASH, "copy-in.sh", &args, env, Some(archive), false).await
 }
 
 fn warn_dns(st: &BoxState) {
@@ -565,20 +566,14 @@ fn warn_dns(st: &BoxState) {
 
 // -------------------------------------------------------------- stop and rm
 
-/// Stop a running box: each cell stops (its
-/// processes, then its dockerd and its containers), bento's own daemons get
-/// SIGTERM (guest::STOP_CELLS), every other process SIGHUP, then SIGKILL
-/// after 5 s, then the VM stops.
+/// Stop a running box: each cell stops (its processes, then its dockerd and
+/// its containers), bento's own daemons get SIGTERM, every other process
+/// SIGHUP, then SIGKILL after 5 s (`bento-cell halt`), then the VM stops.
 async fn halt(st: &BoxState, sb: Option<&Sandbox>) -> Result<()> {
     if let Some(sb) = sb {
         let _ = tokio::time::timeout(
-            Duration::from_secs(30),
-            exec::script(sb, guest::STOP_CELLS, &[], &[]),
-        )
-        .await;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(15),
-            exec::script(sb, guest::HANGUP_ALL, &[], &[]),
+            Duration::from_secs(45),
+            exec::tool(sb, &[guest::CELL_TOOL, "halt"], &[], None, false),
         )
         .await;
     }
@@ -667,13 +662,19 @@ async fn remove_sandbox(st: &BoxState) -> Result<()> {
 
 // --------------------------------------------------------------------- gc
 
-/// `gc`: collects the garbage of the box's nix store, nix's output streamed
-/// (its last line says what it freed). Boots a stopped box, as exec does.
+/// `gc`: collects the garbage of the box's nix store (everything no GC root
+/// holds: older tools, tools no longer in the config, what was built or
+/// fetched by hand), nix's output streamed (its last line says what it
+/// freed). Boots a stopped box, as exec does.
 pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
     let (sb, ..) = ensure_booted(instance, name).await?;
-    util::run_streamed(&sb, "collecting the store's garbage", guest::GC.to_string())
+    let gc = format!("{}/nix-collect-garbage", guest::IMAGE_BIN);
+    let env = [("NIX_REMOTE".to_string(), format!("unix://{}", guest::NIX_SOCK))];
+    exec::tool(&sb, &[&gc], &env, None, true)
         .await
-        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))
+        .and_then(|out| out.check("collecting the store's garbage"))
+        .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
+    Ok(())
 }
 
 // --------------------------------------------------------------------- ls

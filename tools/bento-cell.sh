@@ -12,6 +12,8 @@
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
 #   bento-cell ports <cell>           `<port> <url>` per TCP port something listens on in it now
+#   bento-cell halt                   before the box stops: every cell stops, then bento's own daemons,
+#                                     then every process left gets SIGHUP, SIGKILL after 5 s
 #
 # Exit codes: 3 no such cell, 4 it exists, 5 busy, 1 anything else.
 #
@@ -343,7 +345,42 @@ case $cmd in
     nsenter --net="$NETNS/$1" ss -ltnH | sed -nE 's/^\S+\s+\S+\s+\S+\s+\S*:([0-9]+)\s.*/\1/p' | sort -nu |
       while read -r port; do echo "$port http://$port.$1.stew:$PROXY_PORT/"; done
     ;;
+  halt)
+    # every cell at once (its own processes get HUP, then its dockerd TERM,
+    # which stops its containers, those with --network host too); then TERM
+    # for what bento started in the box (dnsmasq takes HUP as a reload), so
+    # the hang-up doesn't wait out its 5 s for them
+    for c in $(names); do
+      stop "$c" &
+    done
+    wait
+    for f in "$RUN/proxy.pid" "$RUN/dnsmasq.pid"; do
+      if alive "$f"; then kill -TERM "$(cat "$f")" 2>/dev/null || true; fi
+    done
+    pkill -TERM -x nix-daemon || true
+    # every process but PID 1 and this one: HUP, then KILL after 5 s, so
+    # commands see SIGHUP first (bash forks nothing while it looks). Kernel
+    # threads and zombies have an empty cmdline and don't count.
+    busy() {
+      local p c
+      for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        [[ $p == 1 || $p == $$ ]] && continue
+        c=
+        read -r -d '' c <"/proc/$p/cmdline" 2>/dev/null || true
+        [[ -n $c ]] && return 0
+      done
+      return 1
+    }
+    kill -HUP -1 2>/dev/null || true
+    kill -CONT -1 2>/dev/null || true
+    for ((i = 0; i < 50; i++)); do
+      busy || exit 0
+      sleep 0.1
+    done
+    kill -KILL -1 2>/dev/null || true
+    ;;
   *)
-    die "usage: bento-cell boot|create|up|enter|stop|rm|ls|ports …"
+    die "usage: bento-cell boot|create|up|enter|stop|rm|ls|ports|halt …"
     ;;
 esac

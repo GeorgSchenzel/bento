@@ -1,8 +1,8 @@
-//! Running things in a box: bento's own scripts (collected, or streaming an
-//! archive in) and the caller's commands (`exec`, `enter`), byte-exact,
-//! with stdin, a pty, signals and exit codes as contracts.md says.
+//! Running things in a box: bento's own programs (`tool`) and the caller's
+//! commands (`run`: `exec`, `enter`), byte-exact, with stdin, a pty, signals
+//! and exit codes.
 
-use std::io::{Read, Write};
+use std::io::{Read, Write as _};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use microsandbox::protocol::exec::ExecFailureKind;
@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
 use crate::fail;
-use crate::guest::{BASH, RUN};
+use crate::guest::RUN;
 
 pub struct Output {
     pub code: i32,
@@ -21,7 +21,7 @@ pub struct Output {
 }
 
 impl Output {
-    /// Fail unless the script exited 0, with its stderr as the message.
+    /// Fail unless the program exited 0, with its stderr as the message.
     pub fn check(self, what: &str) -> Result<Output> {
         if self.code != 0 {
             let err = String::from_utf8_lossy(&self.stderr);
@@ -31,99 +31,78 @@ impl Output {
     }
 }
 
-/// Run `bash -c <script> bash <args…>` as root in `/`, collecting its output.
-pub async fn script(
+/// msb's error for a program it couldn't start.
+fn spawn_error(e: MicrosandboxError) -> anyhow::Error {
+    match e {
+        MicrosandboxError::ExecFailed(f) if f.kind == ExecFailureKind::NotFound => NotBooted.into(),
+        MicrosandboxError::ExecFailed(f) => fail::fail(failed_code(f.kind), f.message.clone()),
+        e => anyhow::Error::from(e).context("running a command in the box"),
+    }
+}
+
+/// Run one of bento's own programs in the box (`argv[0]` by its path), as
+/// root in `/`. `stdin` is written to it, then closed; a program that ends
+/// before it has read all of it is judged by its exit code alone. `live`:
+/// its output goes to stderr as it comes (progress), else it is collected.
+/// `NotBooted` when msb doesn't find the program.
+pub async fn tool(
     sb: &Sandbox,
-    script: &str,
-    args: &[&str],
+    argv: &[&str],
     env: &[(String, String)],
+    stdin: Option<Vec<u8>>,
+    live: bool,
 ) -> Result<Output> {
-    let mut argv = vec!["-c".to_string(), script.to_string(), "bash".to_string()];
-    argv.extend(args.iter().map(|a| a.to_string()));
+    let args: Vec<String> = argv[1..].iter().map(|a| a.to_string()).collect();
     let env = env.to_vec();
-    let out = sb
-        .exec_with(BASH, move |o| o.args(argv).envs(env).cwd("/"))
-        .await
-        .context("running a script in the box")?;
-    Ok(Output {
-        code: out.status().code,
-        stdout: out.stdout_bytes().to_vec(),
-        stderr: out.stderr_bytes().to_vec(),
-    })
-}
-
-/// A Write that sends what it gets to an async receiver.
-struct ChanWriter(mpsc::Sender<Vec<u8>>);
-
-impl Write for ChanWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = buf.len().min(64 * 1024);
-        self.0
-            .blocking_send(buf[..n].to_vec())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "box side closed"))?;
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Run a script with stdin fed by `produce` (on a blocking thread).
-pub async fn script_with_input<F>(
-    sb: &Sandbox,
-    script: &str,
-    args: &[&str],
-    env: &[(String, String)],
-    produce: F,
-) -> Result<Output>
-where
-    F: FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
-{
-    let mut argv = vec!["-c".to_string(), script.to_string(), "bash".to_string()];
-    argv.extend(args.iter().map(|a| a.to_string()));
-    let env = env.to_vec();
+    let piped = stdin.is_some();
     let mut handle = sb
-        .exec_stream_with(BASH, move |o| o.args(argv).envs(env).cwd("/").stdin_pipe())
+        .exec_stream_with(argv[0], move |o| {
+            let o = o.args(args).envs(env).cwd("/");
+            if piped {
+                o.stdin_pipe()
+            } else {
+                o.stdin_null()
+            }
+        })
         .await
-        .context("running a script in the box")?;
-    let sink = handle.take_stdin().context("no stdin for the script")?;
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
-    let producer = tokio::task::spawn_blocking(move || {
-        let mut w = ChanWriter(tx);
-        produce(&mut w)
-    });
-    let feeder = async {
-        while let Some(chunk) = rx.recv().await {
-            sink.write(&chunk).await.context("writing to the box")?;
+        .map_err(spawn_error)?;
+    let sink = handle.take_stdin();
+    let feed = async {
+        if let (Some(sink), Some(data)) = (sink, stdin) {
+            for chunk in data.chunks(64 * 1024) {
+                if sink.write(chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
         }
-        sink.close().await.context("closing the box's stdin")?;
-        Ok::<_, anyhow::Error>(())
     };
     let collect = async {
-        let (mut out, mut err) = (vec![], vec![]);
+        let (mut stdout, mut stderr) = (vec![], vec![]);
         while let Some(ev) = handle.recv().await {
             match ev {
-                ExecEvent::Stdout(b) => out.extend_from_slice(&b),
-                ExecEvent::Stderr(b) => err.extend_from_slice(&b),
-                ExecEvent::Exited { code } => return Ok((code, out, err)),
+                ExecEvent::Stdout(b) | ExecEvent::Stderr(b) if live => {
+                    let _ = std::io::stderr().write_all(&b);
+                }
+                ExecEvent::Stdout(b) => stdout.extend_from_slice(&b),
+                ExecEvent::Stderr(b) => stderr.extend_from_slice(&b),
+                ExecEvent::Exited { code } => {
+                    return Ok(Output {
+                        code,
+                        stdout,
+                        stderr,
+                    })
+                }
+                ExecEvent::Failed(f) if f.kind == ExecFailureKind::NotFound => {
+                    return Err(NotBooted.into())
+                }
                 ExecEvent::Failed(f) => return Err(anyhow!("{}", f.message)),
                 _ => {}
             }
         }
         Err(anyhow!("lost the connection to the box"))
     };
-    let (fed, collected) = tokio::join!(feeder, collect);
-    let produced = producer.await.context("archive thread")?;
-    let (code, stdout, stderr) = collected?;
-    if code == 0 {
-        fed?;
-        produced?;
-    }
-    Ok(Output {
-        code,
-        stdout,
-        stderr,
-    })
+    tokio::join!(feed, collect).1
 }
 
 /// A caller's command.
@@ -207,13 +186,7 @@ pub async fn run(sb: &Sandbox, cmd: &Command) -> Result<u8> {
             }
         })
         .await
-        .map_err(|e| match e {
-            MicrosandboxError::ExecFailed(f) if f.kind == ExecFailureKind::NotFound => {
-                NotBooted.into()
-            }
-            MicrosandboxError::ExecFailed(f) => fail::fail(failed_code(f.kind), f.message.clone()),
-            e => anyhow::Error::from(e).context("running the command"),
-        })?;
+        .map_err(spawn_error)?;
     let control = handle.control();
 
     let _raw = if tty { RawMode::enter() } else { None };
@@ -381,26 +354,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chan_writer() {
-        let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
-        rt.block_on(async {
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
-            let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-            let expect = data.clone();
-            let w = tokio::task::spawn_blocking(move || {
-                let mut w = ChanWriter(tx);
-                w.write_all(&data).unwrap();
-            });
-            let r = tokio::task::spawn_blocking(move || {
-                let mut got = vec![];
-                while let Some(chunk) = rx.blocking_recv() {
-                    got.extend(chunk);
-                }
-                got
-            });
-            w.await.unwrap();
-            assert_eq!(r.await.unwrap(), expect);
-        });
-    }
 }

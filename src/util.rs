@@ -1,9 +1,7 @@
-use std::io::Write as _;
 use std::path::Path;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use microsandbox::sandbox::Sandbox;
-use microsandbox::ExecEvent;
 
 /// FNV-1a: a stable fingerprint for sandbox labels (std's hasher may change
 /// between Rust releases; a changed fingerprint recreates a sandbox).
@@ -43,33 +41,6 @@ pub async fn label(sb: &Sandbox, key: &str) -> Result<Option<String>> {
         .and_then(|spec| spec.labels.get(key).cloned()))
 }
 
-/// Run a script in a sandbox, forwarding its output live to stderr; fails on
-/// a nonzero exit.
-pub async fn run_streamed(sb: &Sandbox, what: &str, script: String) -> Result<()> {
-    let mut handle = sb
-        .shell_stream(script)
-        .await
-        .with_context(|| format!("{what}: starting"))?;
-    let mut err = std::io::stderr();
-    while let Some(event) = handle.recv().await {
-        match event {
-            ExecEvent::Stdout(b) | ExecEvent::Stderr(b) => {
-                let _ = err.write_all(&b);
-            }
-            ExecEvent::Exited { code } if code != 0 => bail!("{what}: exit code {code}"),
-            ExecEvent::Exited { .. } => return Ok(()),
-            ExecEvent::Failed(f) => bail!("{what}: {f:?}"),
-            _ => {}
-        }
-    }
-    bail!("{what}: lost connection to the sandbox")
-}
-
-/// Quote for a POSIX shell: single quotes, with `'` as `'\''`.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// Write a file through a temp file and a rename, so readers never see half.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("path without a parent")?;
@@ -87,28 +58,6 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quoting_round_trips_through_sh() {
-        for s in [
-            "plain",
-            "a b",
-            "it's",
-            "$(rm -rf /)",
-            "`x`",
-            "\\n",
-            "\"q\"",
-            "'",
-            "",
-        ] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("printf %s {}", sh_quote(s)))
-                .output()
-                .unwrap();
-            assert_eq!(String::from_utf8(out.stdout).unwrap(), s);
-        }
-    }
 
     #[test]
     fn fingerprint_is_stable() {

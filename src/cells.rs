@@ -19,7 +19,9 @@ use crate::state::{self, BoxState, Lock};
 /// Run bento-cell with `args` (`args[1]` is the cell, if any); its exit
 /// codes become bento's.
 async fn tool(sb: &Sandbox, box_name: &str, args: &[&str]) -> Result<exec::Output> {
-    let out = exec::script(sb, &format!("exec {CELL_TOOL} \"$@\""), args, &[]).await?;
+    let mut argv = vec![CELL_TOOL];
+    argv.extend(args);
+    let out = exec::tool(sb, &argv, &[], None, false).await?;
     let cell = args.get(1).copied().unwrap_or("");
     let msg = || {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -194,17 +196,4 @@ mod tests {
         assert!(parse_ports(b"").is_empty());
     }
 
-    #[test]
-    fn the_cell_tool_parses() {
-        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tools/bento-cell.sh");
-        let out = std::process::Command::new("bash")
-            .args(["-n", src])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
 }

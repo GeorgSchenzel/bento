@@ -1,13 +1,12 @@
-//! What runs inside a box: bento's paths, its env, and the boot script that
-//! `create`, `start` and `restart` run before anything else (contracts.md,
-//! Inside a box). Pure: everything here is a string, tested on the host.
+//! What runs inside a box: bento's paths, its env, the tools flake's files
+//! (the scripts of a boot among them) and the arguments of the boot script.
+//! Pure: everything here is a string, tested on the host.
 
 use std::path::Path;
 
 use crate::config::Config;
-use crate::util::sh_quote;
 
-/// The embedded tools' GC root (built in the box, see BOOTSTRAP).
+/// The embedded tools' GC root (built in the box, see tools/bootstrap.sh).
 pub const TOOLS: &str = "/nix/var/nix/gcroots/bento/tools";
 /// The config's tools, one GC root each.
 pub const EXTRA: &str = "/nix/var/nix/gcroots/bento/extra";
@@ -32,15 +31,13 @@ pub const DATA: &str = "/bento/data";
 pub const GIT: &str = "/var/run/bento-git";
 /// git's credential helper in a box (tools/git-credential.sh).
 pub const GIT_HELPER: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-git-credential";
-/// Channel sockets.
-pub const CHANNELS: &str = "/run/bento";
-/// bento's own sockets, logs and pids in the box.
-pub const SYS: &str = "/run/bento-sys";
-/// The box's own nix-daemon (BOOTSTRAP starts it).
+/// The box's own nix-daemon (bootstrap.sh starts it).
 pub const NIX_SOCK: &str = "/nix/var/nix/daemon-socket/socket";
-/// The image's bash: before the first boot's tools exist, it is all there is.
-pub const IMAGE_BASH: &str = "/nix/var/nix/profiles/default/bin/bash";
-/// Where BOOTSTRAP finds the tools flake's files.
+/// The image's own programs: before the first boot's tools exist, they are
+/// all there is.
+pub const IMAGE_BIN: &str = "/nix/var/nix/profiles/default/bin";
+/// Where the tools flake's files are written at each boot: the flake that
+/// bootstrap.sh builds, and the scripts bento runs from there.
 pub const FLAKE_DIR: &str = "/bento/flake";
 pub const GITCONFIG: &str = "/etc/bento/gitconfig";
 pub const WORKSPACE: &str = "/workspace";
@@ -147,233 +144,37 @@ pub fn gitconfig(config: &Config, identity: Option<(&str, &str)>) -> String {
     out
 }
 
-/// What the boot script needs beyond the config.
-pub struct BootInput<'a> {
-    pub config: &'a Config,
-    pub home: &'a Path,
-    pub identity: Option<(String, String)>,
+/// tools/boot.sh's arguments: the host's HOME, the box's gitconfig, then a
+/// name and a vsock port per channel.
+pub fn boot_args(config: &Config, home: &Path, identity: Option<(&str, &str)>) -> Vec<String> {
+    let mut args = vec![home.display().to_string(), gitconfig(config, identity)];
+    for (ch, port) in config.channel_ports() {
+        args.extend([ch.name.clone(), port.to_string()]);
+    }
+    args
 }
 
-/// Runs as root at every boot, after BOOTSTRAP: binds the data disk's
-/// dirs, writes git's config, starts the channel
-/// shims, brings up the cells (bento-cell boot: NAT, the
-/// resolver, the proxy, every cell with a record), and returns once each
-/// answers.
-pub fn boot_script(input: &BootInput) -> String {
-    let c = input.config;
-    let home = input.home.display().to_string();
-    let q = |s: &str| sh_quote(s);
-    let mut s = String::new();
-    s.push_str(&format!(
-        r#"set -eu
-S={SYS}
-mkdir -p "$S" {CHANNELS} /etc/bento
-ismnt() {{ findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }}
-fail() {{ echo "bento: $1" >&2; [ -n "${{2:-}}" ] && tail -n 20 "$2" >&2; exit 1; }}
-ismnt {DATA} || fail "the data disk is not mounted at {DATA}"
-mkdir -p {DATA}/workspace {DATA}/home
-bindto() {{ mkdir -p "$2"; ismnt "$2" || mount --bind "$1" "$2"; }}
-bindto {DATA}/workspace {WORKSPACE}
-bindto {DATA}/home {home}
-"#,
-        home = q(&home),
-    ));
-    let identity = input
-        .identity
-        .as_ref()
-        .map(|(n, e)| (n.as_str(), e.as_str()));
-    s.push_str(&format!(
-        "printf %s {} > {GITCONFIG}\n",
-        q(&gitconfig(c, identity))
-    ));
-    // channels: the route survives a stop, the shim and its socket don't
-    // (a stale socket file stays: remove it first). The shim's settings work
-    // around msb's vsock bugs A and B (phase0.md).
-    for (ch, port) in c.channel_ports() {
-        let sock = format!("{CHANNELS}/{}.sock", ch.name);
-        s.push_str(&format!(
-            "rm -f {sock}\nsetsid -f socat -b 32768 UNIX-LISTEN:{sock},fork,mode=666 \
-             VSOCK-CONNECT:2:{port},setsockopt=40:2:x0000000100000000,setsockopt=40:0:x0000000100000000 \
-             </dev/null >\"$S/channel-{name}.log\" 2>&1\n",
-            name = ch.name
-        ));
-    }
-    // /run and /var/run are plain rootfs dirs (msb mounts no tmpfs; /run
-    // holds msb's own files), so pidfiles and sockets there would outlive a
-    // stop: on the next boot a stale pid belongs to another process. A tmpfs
-    // on /var/run (the cells' namespaces, docker sockets and pids) starts it
-    // empty at every boot. The image has no /var/run. The cells come up
-    // after msb wrote /etc/resolv.conf (bento-cell points it at the in-box
-    // resolver).
-    s.push_str(&format!(
-        r#"mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
-mkdir -m 700 -p {GIT}
-{CELL_TOOL} boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
-"#
-    ));
-    for (ch, _) in c.channel_ports() {
-        let sock = format!("{CHANNELS}/{}.sock", ch.name);
-        s.push_str(&format!(
-            "i=0; until [ -S {sock} ]; do i=$((i+1)); [ $i -gt 100 ] && fail \"channel {name} didn't start\" \"$S/channel-{name}.log\"; sleep 0.1; done\n",
-            name = ch.name
-        ));
-    }
-    s
-}
-
-/// The tools flake's files, written to FLAKE_DIR before BOOTSTRAP.
+/// The tools flake's files, written to FLAKE_DIR at each boot.
 pub const FLAKE_FILES: &[(&str, &str)] = &[
     ("flake.nix", include_str!("../tools/flake.nix")),
     ("flake.lock", include_str!("../tools/flake.lock")),
     ("bento-run.c", include_str!("../tools/bento-run.c")),
     ("bento-cell.sh", include_str!("../tools/bento-cell.sh")),
     ("bento-proxy.py", include_str!("../tools/bento-proxy.py")),
+    ("bootstrap.sh", include_str!("../tools/bootstrap.sh")),
+    ("boot.sh", include_str!("../tools/boot.sh")),
+    ("copy-in.sh", include_str!("../tools/copy-in.sh")),
     (
         "git-credential.sh",
         include_str!("../tools/git-credential.sh"),
     ),
 ];
 
-/// The tools flake's fingerprint: BOOTSTRAP rebuilds the tools when it changes.
+/// The tools flake's fingerprint: bootstrap.sh rebuilds the tools when it changes.
 pub fn tools_hash() -> String {
     let files: Vec<&str> = FLAKE_FILES.iter().flat_map(|(n, c)| [*n, *c]).collect();
     crate::util::fingerprint(&files)
 }
-
-/// The box's own nix, run by IMAGE_BASH at every boot before the boot script
-/// (`$1` the tools' hash, then a name and a flake ref per config tool). The
-/// store lives on the data disk (`/bento/data/nix`), seeded from the image's
-/// own `/nix` at the first boot and bound over `/nix` (with the image's
-/// mount: its profile has none, and the tools are in the store it binds);
-/// nix-daemon serves it; the tools flake and each config tool whose ref
-/// changed are built in it, each with its GC root (a tool no longer in the
-/// config loses its root). The store outlives recreates (the rootfs is the
-/// image again). Nothing collects garbage by itself: `bento gc` (GC).
-pub const BOOTSTRAP: &str = r#"set -eu
-export PATH=/nix/var/nix/profiles/default/bin
-export NIX_SSL_CERT_FILE=/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt
-export NIX_CONFIG='experimental-features = nix-command flakes'
-S=/run/bento-sys D=/bento/data
-mkdir -p "$S"
-fail() { echo "bento: $1" >&2; [ -n "${2:-}" ] && tail -n 20 "$2" >&2; exit 1; }
-bound=
-while read -r _ _ _ _ mp _; do [ "$mp" = /nix ] && bound=1; done </proc/self/mountinfo
-if [ -z "$bound" ]; then
-  mount=
-  for m in /nix/store/*-util-linux-minimal-*-mount/bin/mount; do mount=$m; done
-  [ -x "$mount" ] || fail "the image has no mount"
-  if [ ! -e $D/nix/var/nix/db/db.sqlite ]; then
-    # a store without its db is a seed that didn't finish: seeded again
-    echo "bento: seeding the box's nix store from its image" >&2
-    rm -rf $D/nix.seed $D/nix
-    mkdir -p $D/nix.seed
-    cp -a /nix/. $D/nix.seed/
-    # on the disk before it is the store: a crash leaves the seed or the store whole
-    sync
-    mv -T $D/nix.seed $D/nix
-  fi
-  "$mount" --bind $D/nix /nix
-fi
-export NIX_REMOTE=unix:///nix/var/nix/daemon-socket/socket
-if ! timeout 10 nix store info >/dev/null 2>&1; then
-  rm -f /nix/var/nix/daemon-socket/socket
-  # no build users and no sandbox: builds run as root in the box
-  NIX_CONFIG='sandbox = false
-build-users-group =
-experimental-features = nix-command flakes
-substituters = https://cache.nixos.org
-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='     NIX_REMOTE= nohup nix-daemon </dev/null >"$S/nix-daemon.log" 2>&1 &
-  i=0
-  until timeout 10 nix store info >/dev/null 2>"$S/nix-check.log"; do
-    i=$((i+1)); [ $i -gt 50 ] && fail "the box's nix daemon doesn't answer: $(tail -n 3 "$S/nix-check.log")" "$S/nix-daemon.log"; sleep 0.2
-  done
-fi
-T=/nix/var/nix/gcroots/bento/tools X=/nix/var/nix/gcroots/bento/extra
-mkdir -p /nix/var/bento/extra $X
-if [ "$(cat /nix/var/bento/tools.hash 2>/dev/null)" != "$1" ] || [ ! -e $T ]; then
-  echo "bento: building the box's tools (the first boot downloads ~1 GB)" >&2
-  # without a sandbox, nix refuses every build while the fake HOME exists
-  rm -rf /homeless-shelter
-  nix build path:/bento/flake#default --out-link $T >"$S/tools.log" 2>&1 ||
-    fail "building the box's tools failed" "$S/tools.log"
-  echo "$1" >/nix/var/bento/tools.hash
-fi
-shift
-keep=" "
-while [ $# -ge 2 ]; do
-  name=$1 ref=$2
-  shift 2
-  keep="$keep$name "
-  [ "$(cat /nix/var/bento/extra/$name.ref 2>/dev/null)" = "$ref" ] && [ -e $X/$name ] && continue
-  echo "bento: building tool $name ($ref)" >&2
-  rm -rf /homeless-shelter
-  NIXPKGS_ALLOW_UNFREE=1 nix build --impure "$ref" --out-link $X/$name >"$S/tool-$name.log" 2>&1 ||
-    fail "building tool $name ($ref) failed" "$S/tool-$name.log"
-  printf %s "$ref" >/nix/var/bento/extra/$name.ref
-done
-# a tool no longer in the config: its GC root goes (`bento gc` frees its closure)
-for f in $X/* /nix/var/bento/extra/*.ref; do
-  [ -e "$f" ] || [ -L "$f" ] || continue
-  name=${f##*/}
-  name=${name%.ref}
-  case $keep in *" $name "*) ;; *) rm -f "$f" ;; esac
-done
-"#;
-
-/// `bento gc`: collects the garbage of the box's store (everything no GC root
-/// holds: older tools, tools no longer in the config, what was built or
-/// fetched by hand); nix says what it freed.
-pub const GC: &str = r#"export NIX_REMOTE=unix:///nix/var/nix/daemon-socket/socket
-exec /nix/var/nix/profiles/default/bin/nix-collect-garbage"#;
-
-/// Copies a `copy` entry in: replaces the guest path with the archive's
-/// single top-level entry (named `$2` in it), extracted into `$1`.
-pub const COPY_IN: &str = r#"set -eu
-mkdir -p -- "$1"
-rm -rf -- "$1/$2"
-tar -x --no-same-owner -C "$1" -f -"#;
-
-/// Before HANGUP_ALL: stops every cell at once (bento-cell stop: its own
-/// processes get HUP, then its dockerd TERM, which stops its containers,
-/// those with --network host too), then ends with TERM what bento started in
-/// the box (the proxy, the resolver, nix-daemon; dnsmasq takes HUP as a
-/// reload), so the hang-up doesn't wait out its 5 s for them.
-pub const STOP_CELLS: &str = r#"R=/var/run/cells
-for c in $(/nix/var/nix/gcroots/bento/tools/bin/bento-cell ls); do
-  /nix/var/nix/gcroots/bento/tools/bin/bento-cell stop "$c" &
-done
-wait
-for f in $R/proxy.pid $R/dnsmasq.pid; do
-  [ -f $f ] && kill -TERM "$(cat $f)" 2>/dev/null
-done
-/nix/var/nix/gcroots/bento/tools/bin/pkill -TERM -x nix-daemon
-exit 0"#;
-
-/// Signals every process but PID 1 and itself: HUP, then KILL after 5 s.
-/// Run (by bash, it forks nothing while it looks) before a stop, so commands
-/// see SIGHUP first (contracts.md, stop). Kernel threads and zombies have an
-/// empty cmdline and don't count.
-pub const HANGUP_ALL: &str = r#"busy() {
-  local p c
-  for p in /proc/[0-9]*; do
-    p=${p#/proc/}
-    [[ $p == 1 || $p == $$ ]] && continue
-    c=
-    read -r -d '' c < "/proc/$p/cmdline" 2>/dev/null
-    [[ -n $c ]] && return 0
-  done
-  return 1
-}
-kill -HUP -1 2>/dev/null
-kill -CONT -1 2>/dev/null
-i=0
-while (( i < 50 )); do
-  busy || exit 0
-  sleep 0.1
-  i=$((i+1))
-done
-kill -KILL -1 2>/dev/null
-exit 0"#;
 
 #[cfg(test)]
 mod tests {
@@ -463,49 +264,27 @@ git: {github.com: /t1, gitlab.com: /t2}
     }
 
     #[test]
-    fn boot_script_quotes_paths_and_starts_everything() {
-        let c = cfg();
-        let s = boot_script(&BootInput {
-            config: &c,
-            home: Path::new("/home/u/it's $(x)"),
-            identity: Some(("n".into(), "e".into())),
-        });
-        assert!(s.contains("bindto /bento/data/home '/home/u/it'\\''s $(x)'\n"));
-        assert!(s.contains("VSOCK-CONNECT:2:6000,")); // stew, first by name
-        assert!(s.contains("UNIX-LISTEN:/run/bento/stew.sock,fork,mode=666"));
-        assert!(s.contains("UNIX-LISTEN:/run/bento/wok.sock"));
-        assert!(s.contains("VSOCK-CONNECT:2:6001,"));
-        assert!(s.contains("-b 32768"));
-        // the cells' pids and sockets never outlive a boot: a fresh /var/run
-        // first, made where the image has none
-        let run = s
-            .find("mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run")
-            .unwrap();
-        assert!(run < s.find("bento-cell boot >").unwrap());
-        // binds happen before services
-        let home = s.find("bindto /bento/data/home").unwrap();
-        let shim = s.find("setsid -f socat").unwrap();
-        assert!(home < shim);
-        // the whole script is valid sh
-        let out = std::process::Command::new("sh")
-            .args(["-n", "-c", &s])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+    fn boot_scripts_arguments() {
+        assert_eq!(
+            boot_args(&cfg(), Path::new("/home/u/it's $(x)"), None)[..1],
+            ["/home/u/it's $(x)"]
+        );
+        // channels by name, their vsock ports in that order
+        assert_eq!(
+            boot_args(&cfg(), Path::new("/h"), None)[2..],
+            ["stew", "6000", "wok", "6001"]
         );
     }
 
     #[test]
-    fn helper_scripts_parse() {
-        for s in [COPY_IN, STOP_CELLS, HANGUP_ALL, BOOTSTRAP, GC] {
+    fn the_scripts_parse() {
+        for (name, content) in FLAKE_FILES.iter().filter(|(n, _)| n.ends_with(".sh")) {
             let out = std::process::Command::new("bash")
-                .args(["-n", "-c", s])
+                .args(["-n", "-c", content])
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{s}");
+            let s = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{name}: {s}");
         }
     }
 }
