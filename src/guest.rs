@@ -57,7 +57,7 @@ pub fn cell_cgroup(cell: &str) -> String {
     format!("/sys/fs/cgroup/cell-{cell}/user")
 }
 
-/// A cell's DOCKER_HOST (bento-dockerd listens there).
+/// A cell's DOCKER_HOST (its waiter listens there, then its dockerd).
 pub fn cell_docker_host(cell: &str) -> String {
     format!("unix:///var/run/cells/{cell}/docker.sock")
 }
@@ -261,10 +261,6 @@ pub const FLAKE_FILES: &[(&str, &str)] = &[
     ("flake.lock", include_str!("../tools/flake.lock")),
     ("bento-run.c", include_str!("../tools/bento-run.c")),
     ("bento-cell.sh", include_str!("../tools/bento-cell.sh")),
-    (
-        "bento-dockerd.py",
-        include_str!("../tools/bento-dockerd.py"),
-    ),
     ("bento-proxy.py", include_str!("../tools/bento-proxy.py")),
 ];
 
@@ -367,14 +363,12 @@ mkdir -p -- "$1"
 rm -rf -- "$1/$2"
 tar -x --no-same-owner -C "$1" -f -"#;
 
-/// Before HANGUP_ALL: stops the docker activator (no client starts a dockerd
-/// from here on), then every cell at once (bento-cell stop: its own processes
-/// get HUP, then its dockerd TERM, which stops its containers, those with
-/// --network host too), then ends with TERM what bento started in the box
-/// (the proxy, the resolver, nix-daemon; the activator and dnsmasq take HUP
-/// as a reload), so the hang-up doesn't wait out its 5 s for them.
+/// Before HANGUP_ALL: stops every cell at once (bento-cell stop: its own
+/// processes get HUP, then its dockerd TERM, which stops its containers,
+/// those with --network host too), then ends with TERM what bento started in
+/// the box (the proxy, the resolver, nix-daemon; dnsmasq takes HUP as a
+/// reload), so the hang-up doesn't wait out its 5 s for them.
 pub const STOP_CELLS: &str = r#"R=/var/run/cells
-[ -f $R/dockerd.pid ] && kill -TERM "$(cat $R/dockerd.pid)" 2>/dev/null
 for c in $(/nix/var/nix/gcroots/bento/tools/bin/bento-cell ls); do
   /nix/var/nix/gcroots/bento/tools/bin/bento-cell stop "$c" &
 done

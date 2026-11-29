@@ -6,7 +6,7 @@
 #   bento-cell boot                   at every boot: NAT, the resolver, the proxy, every cell with a record,
 #                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
-#   bento-cell up <cell>              (re)make its namespace, veth and docker socket
+#   bento-cell up <cell>              (re)make its namespace, veth, cgroups and docker socket
 #   bento-cell env <cell>             make sure it's up (its cgroup too), print its env (K=V\0…)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
@@ -20,12 +20,14 @@
 # /var/run/netns/<cell> with a veth pair to the box's namespace (a /30 from
 # 10.200/16 by the cell's index; interface names come from the index, never
 # from the name), NAT out through eth0, and its docker socket
-# /var/run/cells/<cell>/docker.sock (bento-dockerd, one for every cell of the
-# box, told of new and removed cells by SIGHUP). /var/run is a tmpfs made
-# at each boot (guest.rs), so namespaces, sockets and pids never outlive one.
-# Its processes are in cgroups under /sys/fs/cgroup/cell-<cell>: its own
-# (what `exec --cell` starts, which bento puts in `user`) and each of its
-# containers' (its dockerd's --cgroup-parent); its dockerd is in none.
+# /var/run/cells/<cell>/docker.sock, where a waiter in the cell's namespace
+# listens and becomes the cell's dockerd on the first connection (docker_wait).
+# /var/run is a tmpfs made at each boot (guest.rs), so namespaces, sockets and
+# pids never outlive one. Its processes are in cgroups under
+# /sys/fs/cgroup/cell-<cell>: its own in `user` (what `exec --cell` starts,
+# which bento puts there), its docker's in `docker` (the waiter, then dockerd
+# and its containerd) and each of its containers' (its dockerd's
+# --cgroup-parent).
 set -euo pipefail
 export PATH=/nix/var/nix/gcroots/bento/tools/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 
@@ -145,23 +147,43 @@ proxy() {
   die "the proxy doesn't listen on $PROXY_PORT (see $RUN/proxy.log)"
 }
 
-# bento-dockerd: listens on every cell's docker socket. Started with SIGHUP
-# ignored until it has its handler (a HUP during its startup would kill it;
-# its first scan finds every cell anyway).
-activator() {
-  alive "$RUN/dockerd.pid" && return 0
+# The cell's docker: a waiter in its namespace and its `docker` cgroup that
+# listens on its docker socket and, on the first connection, execs dockerd
+# with the socket (systemd's LISTEN_FDS protocol, `-H fd://`): the same
+# process, so its pid is the cell's docker whether or not a dockerd runs yet.
+# A cell nobody uses docker in runs no dockerd. After its dockerd exited the
+# socket refuses until the cell's next `up`. (systemd-socket-activate hands
+# on PATH and what -E names, nothing else of this env.)
+docker_wait() {
+  local c=$1 i
+  alive "$RUN/$c/waiter.pid" && return 0
+  rm -f "$RUN/$c/docker.sock"
   (
-    trap '' HUP
-    exec setsid bento-dockerd </dev/null >>"$RUN/dockerd.log" 2>&1 9>&-
-  ) &
-  echo $! >"$RUN/dockerd.pid"
+    echo "$BASHPID" >"$CG/cell-$c/docker/cgroup.procs"
+    exec nsenter --net="$NETNS/$c" setsid systemd-socket-activate -l "$RUN/$c/docker.sock" \
+      -E SSL_CERT_FILE=/nix/var/nix/gcroots/bento/tools/etc/ssl/certs/ca-bundle.crt \
+      dockerd \
+      --data-root "$CELLS/$c/docker" \
+      --exec-root "$RUN/$c/exec" \
+      --pidfile "$RUN/$c/docker.pid" \
+      -H fd:// \
+      --bip 10.210.0.1/24 \
+      --default-address-pool base=10.211.0.0/16,size=24 \
+      --cgroup-parent "/cell-$c"
+  ) </dev/null >>"$RUN/$c/dockerd.log" 2>&1 9>&- &
+  echo $! >"$RUN/$c/waiter.pid"
+  for ((i = 0; i < 100; i++)); do
+    [ -S "$RUN/$c/docker.sock" ] && return 0
+    sleep 0.05
+  done
+  die "cell $c: its docker socket didn't appear (see $RUN/$c/dockerd.log)"
 }
 
 up() {
-  local c=$1 n h i
+  local c=$1 n h
   n=$(cat "$CELLS/$c/index")
   h=vcell$n
-  mkdir -p "$RUN/$c" "$WS/$c"
+  mkdir -p "$RUN/$c" "$WS/$c" "$CG/cell-$c/user" "$CG/cell-$c/docker"
   [ -e "$NETNS/$c" ] || ip netns add "$c"
   ip -n "$c" link set lo up
   if ! ip -n "$c" link show eth0 >/dev/null 2>&1; then
@@ -173,31 +195,11 @@ up() {
   ip -n "$c" addr replace "10.200.$n.2/30" dev eth0
   ip -n "$c" link set eth0 up
   ip -n "$c" route replace default via "10.200.$n.1"
-  if [ ! -S "$RUN/$c/docker.sock" ] || ! alive "$RUN/dockerd.pid"; then
-    activator
-    kill -HUP "$(cat "$RUN/dockerd.pid")"
-    for ((i = 0; i < 100; i++)); do
-      [ -S "$RUN/$c/docker.sock" ] && return 0
-      sleep 0.05
-    done
-    die "cell $c: its docker socket didn't appear (see $RUN/dockerd.log)"
-  fi
+  docker_wait "$c"
 }
 
 # The cell's own processes (not its containers, which its dockerd stops).
 user_pids() { cat "$CG/cell-$1/user/cgroup.procs" 2>/dev/null || true; }
-
-# Every process in cell $1's network namespace: once its dockerd is down,
-# what is left of its docker there (a dockerd that was still starting, so
-# without its pidfile; what a killed one left).
-netns_pids() {
-  [ -e "$NETNS/$1" ] || return 0
-  local want p
-  want="net:[$(stat -L -c %i "$NETNS/$1")]"
-  for p in /proc/[0-9]*; do
-    if [ "$(readlink "$p/ns/net" 2>/dev/null)" = "$want" ]; then echo "${p#/proc/}"; fi
-  done
-}
 
 # Kill everything in cgroup $1 and wait until it is empty.
 kill_cgroup() {
@@ -224,8 +226,9 @@ stop() {
     done
     kill_cgroup "$CG/cell-$c/user"
   fi
-  # its dockerd last: SIGTERM stops its containers and its containerd
-  pidf=$RUN/$c/docker.pid
+  # its docker last (the waiter, or the dockerd it became: SIGTERM stops its
+  # containers and its containerd)
+  pidf=$RUN/$c/waiter.pid
   if alive "$pidf"; then
     kill -TERM "$(cat "$pidf")" 2>/dev/null || true
     for ((i = 0; i < 200; i++)); do
@@ -234,10 +237,7 @@ stop() {
     done
     if alive "$pidf"; then kill -KILL "$(cat "$pidf")" 2>/dev/null || true; fi
   fi
-  # whatever is left: in its namespace, and in its cgroups
-  pids=$(netns_pids "$c")
-  # shellcheck disable=SC2086
-  if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
+  # whatever is left (of a dockerd that was killed)
   kill_cgroup "$CG/cell-$c"
 }
 
@@ -256,8 +256,6 @@ remove() {
     find "$CG/cell-$c" -depth -type d -exec rmdir {} + 2>/dev/null || true
   fi
   rm -rf "${RUN:?}/$c" "${CELLS:?}/$c" "${WS:?}/$c"
-  # its socket goes from bento-dockerd
-  if alive "$RUN/dockerd.pid"; then kill -HUP "$(cat "$RUN/dockerd.pid")" || true; fi
 }
 
 cmd=${1:-}
@@ -268,14 +266,13 @@ case $cmd in
     nat
     resolver
     proxy
-    activator
     # a cell that doesn't come up doesn't fail the boot: its next exec tries
     # again and says why
     for c in $(names); do
       "$0" up "$c" || echo "bento-cell: cell $c didn't come up" >&2
     done
-    # a connection to its socket starts a cell's dockerd: where docker was
-    # used, containers with a restart policy come back by themselves
+    # a connection to its socket makes a cell's waiter its dockerd: where
+    # docker was used, containers with a restart policy come back by themselves
     for c in $(names); do
       if [ -d "$CELLS/$c/docker" ]; then
         socat -u /dev/null "UNIX-CONNECT:$RUN/$c/docker.sock" || echo "bento-cell: cell $c: its docker didn't start" >&2
@@ -306,12 +303,11 @@ case $cmd in
     ;;
   env)
     need "${1:-}"
-    if ! { [ -e "$NETNS/$1" ] && [ -S "$RUN/$1/docker.sock" ] && alive "$RUN/dockerd.pid"; }; then
+    if ! { [ -e "$NETNS/$1" ] && alive "$RUN/$1/waiter.pid"; }; then
       lock
       need "$1"
       up "$1"
     fi
-    mkdir -p "$CG/cell-$1/user"
     cat "$CELLS/$1/env"
     ;;
   stop)

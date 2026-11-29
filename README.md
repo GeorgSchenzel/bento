@@ -88,11 +88,14 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   `cell create -e`, `DOCKER_HOST` and `BENTO_CELL`), in the cell's cgroup
   `/sys/fs/cgroup/cell-<cell>/user`; what it starts stays in both. That
   cgroup is what `cell stop` hangs up and `cell rm` finds running; the
-  cell's containers have their own cgroups beside it.
+  cell's dockerd and its containers have their own cgroups beside it.
   Each cell has its own dockerd, started on the first connection to its
-  socket (`tools/bento-dockerd.py`, one process for all of a box's cells,
-  hands dockerd the listening socket) with pools outside 172.16/12; there is
-  no box-level dockerd. Names: a dnsmasq on
+  socket (a waiter per cell listens there, `systemd-socket-activate` in the
+  cell's namespace, and execs dockerd with the socket; `DOCKER_HOST` or the
+  socket itself, as testcontainers opens it) with pools outside 172.16/12;
+  a cell nobody uses docker in runs none, and there is no box-level dockerd.
+  After a dockerd died, its socket refuses until the cell is next entered
+  (`exec --cell`). Names: a dnsmasq on
   `10.199.0.1` forwards to msb's gateway, and the box's `/etc/resolv.conf`
   points at it, for every cell and container. Every boot makes the NAT, the
   resolver and each recorded cell again, and starts the dockerd of each cell

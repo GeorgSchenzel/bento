@@ -89,6 +89,9 @@ out_of() { "$B" exec "$@" </dev/null 2>/dev/null; }
 cx() { "$B" exec "$1" --cell "$2" "${@:3}" </dev/null; } # exec in a cell, without stdin
 cell_out() { cx "$@" 2>/dev/null; }
 state_is() { "$B" ls --json | grep -q "\"name\":\"p0-a\",\"state\":\"$1\""; }
+# whether a dockerd runs for a cell (its waiter, which has dockerd's arguments, is none)
+has_dockerd() { "$B" exec p0-a -- sh -c "pgrep -x dockerd -a | grep -q -- '--data-root /bento/data/cells/$1/'" </dev/null >/dev/null 2>&1; }
+no_dockerd() { ! has_dockerd "$1"; }
 
 cleanup() {
   section ""
@@ -398,6 +401,11 @@ s_cells() {
   done
   check "the box's namespace doesn't see a cell's loopback" sh -c "! '$B' exec p0-a -- curl -sS -m 2 http://127.0.0.1:5173/ </dev/null >/dev/null 2>&1"
   # docker per cell: the same published port in both
+  check "a cell nobody used docker in runs no dockerd" sh -c "! '$B' exec p0-a -- pgrep -x dockerd </dev/null >/dev/null 2>&1"
+  # as testcontainers does: the socket itself, no docker CLI
+  check "two: the first connection to its socket starts its dockerd" test "$(cell_out p0-a two -- sh -c 'curl -sS -m 30 --unix-socket "${DOCKER_HOST#unix://}" http://d/_ping')" = OK
+  check "... its own" has_dockerd two
+  check "... and no other" no_dockerd one
   for c in one two; do
     expect_code "$c: docker starts on first use" 0 cx p0-a $c -- docker info
     expect_code "$c: a container with -p 8080:80" 0 cx p0-a $c -- sh -c "docker rm -f web >/dev/null 2>&1; docker run -d --name web --restart unless-stopped -p 8080:80 -v /bento/data/e2e-web-$c:/usr/share/nginx/html:ro nginx:alpine"
@@ -413,7 +421,7 @@ s_cells() {
   expect_code "cell rm without --force refuses while processes run" 125 bento cell rm p0-a one
   expect_code "cell stop" 0 bento cell stop p0-a one
   check "... one's processes are gone" sh -c "! '$B' exec p0-a -- pgrep -f '[s]leep 1000|[h]ttp.server 5173 --bind 127.0.0.1 --directory /bento/data/e2e-web-one' </dev/null >/dev/null 2>&1"
-  check "... and its dockerd" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null 2>&1"
+  check "... and its dockerd" no_dockerd one
   check "... two's stay" sh -c "'$B' exec p0-a -- pgrep -f '[s]leep 1001' </dev/null >/dev/null && test \"\$('$B' exec p0-a --cell two -- curl -sS http://127.0.0.1:8080/ </dev/null)\" = served-by-two"
   check "... one works again at once (its docker too)" test "$(cell_out p0-a one -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
   cx p0-a one -- docker start web >/dev/null 2>&1
@@ -425,17 +433,12 @@ s_cells() {
   # leaves it to its dockerd (SIGTERM), never hangs it up
   cx p0-a one -- sh -c "docker rm -f hostnet >/dev/null 2>&1; mkdir -p /bento/data/e2e-hostnet && rm -f /bento/data/e2e-hostnet/got &&
     docker run -d --name hostnet --network host -v /bento/data/e2e-hostnet:/m alpine:3 sh -c 'trap \"echo hup > /m/got; exit 0\" HUP; trap \"echo term > /m/got; exit 0\" TERM; while :; do sleep 0.2; done'" >/dev/null 2>&1
-  # the activator dies: the next exec --cell starts another (which a SIGHUP at
-  # once doesn't kill); the dockerds the dead one started keep their sockets
-  ACT=$(out_of p0-a -- cat /var/run/cells/dockerd.pid)
-  bx p0-a -- sh -c "kill -9 $ACT" >/dev/null 2>&1
-  expect_code "after the activator died: docker in a cell" 0 cx p0-a two -- docker info
-  check "... a new activator runs" bx p0-a -- sh -c "p=\$(cat /var/run/cells/dockerd.pid) && [ \"\$p\" != '$ACT' ] && kill -0 \$p"
-  check "... the old dockerd and its container went on" test "$(cell_out p0-a two -- curl -sS -m 5 http://127.0.0.1:8080/)" = served-by-two
+  # a dockerd that died: its socket refuses until the cell is entered again
+  bx p0-a -- sh -c 'kill -9 "$(cat /var/run/cells/two/docker.pid)"' >/dev/null 2>&1
+  expect_code "after a cell's dockerd died: its next exec starts docker again" 0 cx p0-a two -- docker info
+  cx p0-a two -- docker start web >/dev/null 2>&1
   expect_code "cell stop with a --network host container" 0 bento cell stop p0-a one
   check "... it got SIGTERM from its dockerd, not SIGHUP" test "$(out_of p0-a -- cat /bento/data/e2e-hostnet/got)" = term
-  sleep 2 # the new activator listens again on one's socket once its old dockerd is gone (it looks each second)
-  expect_code "... then docker in that cell starts a dockerd through the new activator" 0 cx p0-a one -- docker info
   cx p0-a one -- docker rm -f hostnet >/dev/null 2>&1
   # a restart: each cell's dockerd stops its containers properly first; both
   # cells come back, and their containers with a restart policy by themselves
@@ -466,7 +469,7 @@ s_cells() {
   # rm: everything of one goes, two stays; right after a boot, while one's
   # dockerd may still be starting
   expect_code "cell rm --force" 0 bento cell rm p0-a one --force
-  check "... its dockerd too" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null"
+  check "... its docker too" sh -c "! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/one/' </dev/null >/dev/null"
   check "... its dir, record, docker data and namespace are gone" sh -c "'$B' exec p0-a -- sh -c 'test ! -e /workspace/one && test ! -e /bento/data/cells/one && test ! -e /var/run/netns/one && test ! -e /var/run/cells/one' </dev/null"
   check "... cell ls shows it no more" sh -c "'$B' cell ls p0-a | grep -q '^two  up' && ! '$B' cell ls p0-a | grep -q '^one '"
   check "... two still serves" test "$(cell_out p0-a two -- curl -sS -m 10 --retry 10 --retry-all-errors http://127.0.0.1:8080/)" = served-by-two
@@ -519,7 +522,8 @@ s_proxy() {
   expect_code "cell ports of a missing box is 121" 121 bento cell ports p0-none one
   expect_code "restart" 0 bento restart p0-a
   check "after a restart: the proxy is published again" test "$(curl -sf -m 10 --retry 10 --retry-all-errors --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>/dev/null)" = served-by-two
-  check "after a restart: a cell that never used docker has no dockerd" sh -c "'$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/two/' </dev/null >/dev/null && ! '$B' exec p0-a -- pgrep -f '[d]ockerd --data-root /bento/data/cells/e2e-stew-k3fq/' </dev/null >/dev/null"
+  check "after a restart: the dockerd of a cell with docker data" has_dockerd two
+  check "... a cell that never used docker has none" no_dockerd e2e-stew-k3fq
   expect_code "stop the box" 0 bento stop p0-a
   check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
   check "cell ls of a stopped box: cell create and cell rm kept its record" test "$("$B" cell ls p0-a)" = "e2e-stew-k3fq  down  /workspace/e2e-stew-k3fq

@@ -32,7 +32,12 @@
               chmod 755 $out/bin/${name}
             '';
           bento-cell = script "bento-cell" "${pkgs.bash}/bin/bash" ./bento-cell.sh;
-          bento-dockerd = script "bento-dockerd" "${pkgs.python3}/bin/python3" ./bento-dockerd.py;
+          # each cell's docker socket until its first connection (bento-cell);
+          # of systemd only this, which docker's closure has already
+          socket-activate = pkgs.runCommand "systemd-socket-activate" { } ''
+            mkdir -p $out/bin
+            ln -s ${pkgs.systemdMinimal}/bin/systemd-socket-activate $out/bin/
+          '';
           bento-proxy = script "bento-proxy" "${pkgs.python3}/bin/python3" ./bento-proxy.py;
         in
         {
@@ -42,7 +47,7 @@
             paths = with pkgs; [
               bento-run
               bento-cell # cells: namespaces, NAT, the resolver
-              bento-dockerd # the cells' docker sockets, a dockerd on first use
+              socket-activate # the cells' docker sockets, a dockerd on first use
               bento-proxy # the box's HTTP proxy to its cells
               bashInteractive # bento's scripts and `enter`
               coreutils
