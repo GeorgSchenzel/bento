@@ -238,9 +238,7 @@ check "... served by its own nix-daemon" sh -c "'$B' exec p0-a -- nix store info
 check "... which builds" sh -c "'$B' exec p0-a -- nix build --no-link --print-out-paths --impure --expr 'derivation { name = \"e2e\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [\"-c\" \"echo \$RANDOM > \$out\"]; }' </dev/null >/dev/null 2>&1"
 check "ls shows p0-a running" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"running\"'"
 expect_code "create of an existing name is 123" 123 bento create p0-a
-expect_code "create -e" 0 bento create p0-b -e BOXVAR=b1
-check "create -e is set in the box" test "$(out_of p0-b -- printenv BOXVAR)" = b1
-expect_code "create -e of bento's own name is 120" 120 bento create p0-c -e PATH=/x
+expect_code "create p0-b" 0 bento create p0-b
 
 section "exec"
 head -c 16777216 /dev/urandom >"$H/blob"
@@ -321,9 +319,9 @@ check "copy: re-copied at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = cop
 check "copy if_missing: the box's version stays" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-edited
 
 write_config "  E2E_ENV2: x"
-expect_code "restart applies a changed env" 0 bento restart p0-a
+check "a changed env applies at the next exec, without a restart" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
+expect_code "restart after a changed env" 0 bento restart p0-a
 check "... without a recreate: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
-check "... the new env" test "$(out_of p0-a -- printenv E2E_ENV2)" = x
 KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
 write_config "  E2E_ENV2: x" "  - {guest: /etc/e2e-ro-2, host: $H/ro/file}"
 expect_code "a changed spec (a new files entry) recreates" 0 bento restart p0-a

@@ -80,7 +80,8 @@ in
       default = { };
       description = ''
         bento's global config (contracts.md, Global config), written to
-        ~/.config/bento/config.yaml. Changes apply at each box's next boot.
+        ~/.config/bento/config.yaml. `env` and `env_files` apply at the next
+        exec, the rest at each box's next boot (`bento restart`).
       '';
       example = lib.literalExpression ''
         {

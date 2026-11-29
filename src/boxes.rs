@@ -17,7 +17,7 @@ use crate::fail::{self, fail};
 use crate::guest::{self, BootInput};
 use crate::instance::Instance;
 use crate::names;
-use crate::state::{self, Boot, BoxState, Lock, Phase};
+use crate::state::{self, BoxState, Lock, Phase};
 use crate::util;
 
 /// Bump when what a box's msb spec means changes: recreates every box at
@@ -110,10 +110,7 @@ pub struct Record {
 /// msb hands a box the host's DNS servers once, when it boots: after a
 /// network change its names stop resolving until it is restarted.
 pub fn dns_stale(st: &BoxState) -> bool {
-    match (
-        st.boot.as_ref().and_then(|b| b.host_dns.as_ref()),
-        util::host_dns(),
-    ) {
+    match (st.host_dns.as_ref(), util::host_dns()) {
         (Some(booted), Some(now)) => *booted != now,
         _ => false,
     }
@@ -130,7 +127,7 @@ pub async fn record(instance: &Instance, st: &BoxState) -> Result<Record> {
 
 // ------------------------------------------------------------------ create
 
-pub async fn create(instance: &Instance, name: &str, env: Vec<(String, String)>) -> Result<()> {
+pub async fn create(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     check_host()?;
     let config = config_strict(instance)?;
@@ -152,10 +149,9 @@ pub async fn create(instance: &Instance, name: &str, env: Vec<(String, String)>)
             name: name.to_string(),
             msb_name,
             ip,
-            env,
             cells: vec![],
             phase: Phase::Creating,
-            boot: None,
+            host_dns: None,
         };
         let lock = Lock::box_lock(instance, name)?;
         state::save(instance, &st)?;
@@ -552,7 +548,7 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     bootstrap(config, sb).await?;
     let home = &instance.user_home;
     let own = guest::own_env(config, &st.name, home);
-    let env = guest::merge_env(&[&own, &config.env, &st.env]);
+    let env = guest::merge_env(&[&own, &config.env]);
     let input = BootInput {
         config,
         home,
@@ -582,11 +578,7 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     )
     .await?
     .check("booting the box")?;
-    st.boot = Some(Boot {
-        env: guest::merge_env(&[&own, &config.env]),
-        env_files: config.env_files.clone(),
-        host_dns: util::host_dns(),
-    });
+    st.host_dns = util::host_dns();
     state::save(instance, st)?;
     Ok(())
 }
@@ -735,10 +727,9 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
                         name: name.into(),
                         msb_name: msb_name.clone(),
                         ip: Ipv4Addr::UNSPECIFIED,
-                        env: vec![],
                         cells: vec![],
                         phase: Phase::Ready,
-                        boot: None,
+                        host_dns: None,
                     });
                     halt(&fake, sb.as_ref()).await
                 };

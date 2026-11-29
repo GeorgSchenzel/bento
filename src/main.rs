@@ -37,12 +37,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Make a box and boot it once
-    Create {
-        name: String,
-        /// Per-box env, for the box's life
-        #[arg(short = 'e', value_name = "K=V")]
-        env: Vec<String>,
-    },
+    Create { name: String },
     /// Boot a stopped box (a running one: warn when its DNS is stale)
     Start { name: String },
     /// Stop, then start: applies a changed config
@@ -212,12 +207,8 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
 
 async fn run(instance: &Instance, command: Command) -> Result<u8> {
     match command {
-        Command::Create { name, env } => {
-            let env = env
-                .iter()
-                .map(|e| names::parse_env_arg(e))
-                .collect::<Result<Vec<_>>>()?;
-            boxes::create(instance, &name, env).await?;
+        Command::Create { name } => {
+            boxes::create(instance, &name).await?;
             Ok(0)
         }
         Command::Start { name } => {
@@ -313,23 +304,20 @@ struct ExecArgs {
     env: Vec<String>,
 }
 
-/// The env of a caller's command: bento's own and the global env as of the
-/// box's boot, its env_files read now, the box's `create -e`, the cell's
-/// (its `cell create -e`, DOCKER_HOST, BENTO_CELL), then `-e`. An env_files
-/// entry that `-e` overrides isn't read; one that can't be read is a
-/// warning, and its variable stays unset.
+/// The env of a caller's command: bento's own, the global env and its
+/// env_files (the config as it is now, the files read now), the cell's (its
+/// `cell create -e`, DOCKER_HOST, BENTO_CELL), then `-e`. An env_files entry
+/// that `-e` overrides isn't read; one that can't be read is a warning, and
+/// its variable stays unset.
 fn command_env(
-    st: &state::BoxState,
+    own: &[(String, String)],
+    config: &config::Config,
     cell: &[(String, String)],
     extra: &[(String, String)],
     tty: bool,
-) -> Result<Vec<(String, String)>> {
-    let boot = st
-        .boot
-        .as_ref()
-        .ok_or_else(|| fail::fail(fail::OTHER, "the box has never booted"))?;
+) -> Vec<(String, String)> {
     let mut files = vec![];
-    for (name, path) in &boot.env_files {
+    for (name, path) in &config.env_files {
         if extra.iter().any(|(k, _)| k == name) {
             continue;
         }
@@ -359,9 +347,7 @@ fn command_env(
     } else {
         vec![]
     };
-    Ok(guest::merge_env(&[
-        &term, &boot.env, &files, &st.env, cell, extra,
-    ]))
+    guest::merge_env(&[&term, own, &config.env, &files, cell, extra])
 }
 
 /// The command's dir: `-w`, else /workspace or the cell's dir. A relative
@@ -395,12 +381,13 @@ async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String
     if argv.is_empty() {
         return Err(fail::usage("no command"));
     }
-    let (sb, st, _config) = boxes::ensure_running(instance, name, a.no_start).await?;
+    let (sb, _, config) = boxes::ensure_running(instance, name, a.no_start).await?;
     let cell_env = match &a.cell {
         Some(c) => cells::enter(&sb, name, c).await?,
         None => vec![],
     };
-    let env = command_env(&st, &cell_env, &extra, a.tty)?;
+    let own = guest::own_env(&config, name, &instance.user_home);
+    let env = command_env(&own, &config, &cell_env, &extra, a.tty);
     exec::run(
         &sb,
         exec::Command {
@@ -523,7 +510,8 @@ mod tests {
             _ => panic!(),
         }
         assert!(p(&["exec", "b"]).is_err());
-        assert!(p(&["create", "b", "-e", "A=1", "-e", "B=2"]).is_ok());
+        assert!(p(&["create", "b"]).is_ok());
+        assert!(p(&["create", "b", "-e", "A=1"]).is_err());
         assert!(p(&["rm", "b", "--force"]).is_ok());
         assert!(p(&["restart", "b"]).is_ok());
         assert!(p(&["gc", "b"]).is_ok());
@@ -574,64 +562,64 @@ mod tests {
         assert!(v.to_string().contains("(contract 2)"));
     }
 
+    fn config_with(
+        env: &[(&str, &str)],
+        env_files: &[(&str, std::path::PathBuf)],
+    ) -> config::Config {
+        config::Config {
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            env_files: env_files
+                .iter()
+                .map(|(k, p)| (k.to_string(), p.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn command_env_order_and_env_files() {
         let d = std::env::temp_dir().join(format!("bento-env-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("tok"), "secret\n").unwrap();
-        let st = state::BoxState {
-            name: "b".into(),
-            msb_name: "bento-b".into(),
-            ip: std::net::Ipv4Addr::new(127, 77, 0, 1),
-            env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
-            cells: vec![],
-            phase: state::Phase::Ready,
-            boot: Some(state::Boot {
-                env: vec![
-                    ("PATH".into(), "/p".into()),
-                    ("A".into(), "global".into()),
-                    ("G".into(), "g".into()),
-                ],
-                env_files: vec![("TOK".into(), d.join("tok"))],
-                host_dns: None,
-            }),
-        };
-        let env = command_env(&st, &[], &[("B".into(), "exec".into())], false).unwrap();
+        let own = [("PATH".to_string(), "/p".to_string())];
+        let config = config_with(
+            &[("A", "global"), ("B", "global")],
+            &[("TOK", d.join("tok"))],
+        );
+        let env = command_env(&own, &config, &[], &[("B".into(), "exec".into())], false);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("A"), Some("box"));
+        assert_eq!(get("A"), Some("global"));
         assert_eq!(get("B"), Some("exec"));
-        assert_eq!(get("G"), Some("g"));
         assert_eq!(get("TOK"), Some("secret"));
         assert_eq!(get("PATH"), Some("/p"));
         assert_eq!(get("TERM"), None);
         // -e TOK wins over env_files.TOK
-        let env = command_env(&st, &[], &[("TOK".into(), "caller".into())], false).unwrap();
+        let env = command_env(
+            &own,
+            &config,
+            &[],
+            &[("TOK".into(), "caller".into())],
+            false,
+        );
         let tok: Vec<_> = env.iter().filter(|(n, _)| n == "TOK").collect();
         assert_eq!(tok, [&("TOK".to_string(), "caller".to_string())]);
+        // the file is read at each exec
+        std::fs::write(d.join("tok"), "rotated\n").unwrap();
+        let env = command_env(&own, &config, &[], &[], false);
+        assert!(env.contains(&("TOK".to_string(), "rotated".to_string())));
         // an unreadable file: a warning, the variable unset
         std::fs::remove_file(d.join("tok")).unwrap();
-        let env = command_env(&st, &[], &[], false).unwrap();
+        let env = command_env(&own, &config, &[], &[], false);
         assert!(!env.iter().any(|(n, _)| n == "TOK"));
-        // an overridden env_files file isn't read: its absence doesn't matter
-        assert!(command_env(&st, &[], &[("TOK".into(), "caller".into())], false).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn cell_env_between_the_boxs_and_exec_e() {
-        let st = state::BoxState {
-            name: "b".into(),
-            msb_name: "bento-b".into(),
-            ip: std::net::Ipv4Addr::new(127, 77, 0, 1),
-            env: vec![("A".into(), "box".into()), ("B".into(), "box".into())],
-            cells: vec![],
-            phase: state::Phase::Ready,
-            boot: Some(state::Boot {
-                env: vec![("PATH".into(), "/p".into())],
-                env_files: vec![],
-                host_dns: None,
-            }),
-        };
+    fn cell_env_between_the_globals_and_exec_e() {
+        let config = config_with(&[("A", "global"), ("B", "global")], &[]);
         let cell = [
             ("B".to_string(), "cell".to_string()),
             ("C".into(), "cell".into()),
@@ -641,9 +629,9 @@ mod tests {
             ),
         ];
         let extra = [("C".to_string(), "exec".to_string())];
-        let env = command_env(&st, &cell, &extra, false).unwrap();
+        let env = command_env(&[], &config, &cell, &extra, false);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("A"), Some("box"));
+        assert_eq!(get("A"), Some("global"));
         assert_eq!(get("B"), Some("cell"));
         assert_eq!(get("C"), Some("exec"));
         assert_eq!(

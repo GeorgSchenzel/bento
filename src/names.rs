@@ -67,7 +67,7 @@ pub fn is_env_name(name: &str) -> bool {
 }
 
 /// bento's own env names (contracts.md, Inside a box): set by bento in every
-/// process it starts, never by the config, `create -e` or `exec -e`. Anything
+/// process it starts, never by the config, `cell create -e` or `exec -e`. Anything
 /// starting with `BENTO_` is bento's too.
 pub const RESERVED_ENV: &[&str] = &[
     "PATH",

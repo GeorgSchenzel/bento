@@ -1,5 +1,5 @@
 //! bento's record of each box, under `$BENTO_HOME/boxes/<name>/`: `box.json`
-//! (its address, its `create -e` env, what its last boot applied) and
+//! (its address, its cells' names, the host's DNS at its last boot) and
 //! `disk.img`, its data disk. The box itself never sees this dir.
 
 use std::collections::BTreeSet;
@@ -33,26 +33,14 @@ pub struct BoxState {
     /// and `ls` work even when the config doesn't parse.
     pub msb_name: String,
     pub ip: Ipv4Addr,
-    /// `create -e`, for the box's life.
-    pub env: Vec<(String, String)>,
     /// Its cells' names, sorted: written at `cell create` and `cell rm`, and
     /// brought in line with the box (the truth) whenever `cell ls` finds it
     /// running. What `cell ls` lists while it is stopped.
     #[serde(default)]
     pub cells: Vec<String>,
     pub phase: Phase,
-    /// What the last boot applied; None before the first.
-    pub boot: Option<Boot>,
-}
-
-/// The global config's part a boot fixes until the next one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Boot {
-    /// bento's own env and the global `env`, in order.
-    pub env: Vec<(String, String)>,
-    /// Read at each exec.
-    pub env_files: Vec<(String, PathBuf)>,
-    /// The host's DNS servers as msb handed them to the box (util::host_dns).
+    /// The host's DNS servers as msb handed them to the box at its last boot
+    /// (util::host_dns).
     #[serde(default)]
     pub host_dns: Option<String>,
 }
@@ -218,10 +206,9 @@ pub mod tests {
             name: name.into(),
             msb_name: format!("t-{name}"),
             ip,
-            env: vec![("A".into(), "b".into())],
             cells: vec!["c".into()],
             phase: Phase::Ready,
-            boot: None,
+            host_dns: None,
         }
     }
 

@@ -18,7 +18,7 @@ Linux (x86_64, aarch64) with KVM. macOS is for later.
 ## Commands
 
 ```
-bento create <name> [-e K=V]…            make a box and boot it once
+bento create <name>                      make a box and boot it once
 bento start <name>                       boot a stopped box
 bento restart <name>                     stop + start: applies a changed config
 bento stop <name>                        each cell stops (its dockerd stops its containers), then
@@ -71,10 +71,7 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 - A box's **data disk** is a sparse ext4 image in `$BENTO_HOME/boxes/<name>/`,
   mounted at `/bento/data`; every boot binds its `workspace` and `home` dirs
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and
-  recreates; `rm` deletes it. The rootfs is reset when a box is recreated: at
-  a boot after what msb sets up changed (the image, `files`, `git`,
-  `channels`); the rest of the config (`env`, `env_files`,
-  `tools`, `copy`) applies at each boot or exec. Its size is fixed at the first create (`disk_gib`,
+  recreates; `rm` deletes it. Its size is fixed at the first create (`disk_gib`,
   64 by default).
 - **Network**: a box reaches the internet and msb's DNS, never the host's own
   services (channels are the way to them). msb hands a box the host's DNS
@@ -85,7 +82,7 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   namespace `/var/run/netns/<cell>` with a veth pair (a /30 from 10.200/16)
   and NAT out through the box's interface. `exec --cell` enters it with
   `nsenter --net` (default dir `/workspace/<cell>`, env plus the cell's
-  `create -e`, `DOCKER_HOST` and `BENTO_CELL`); what it starts stays there.
+  `cell create -e`, `DOCKER_HOST` and `BENTO_CELL`); what it starts stays there.
   Each cell has its own dockerd, started on the first connection to its
   socket (`tools/bento-dockerd.py`, one process for all of a box's cells,
   hands dockerd the listening socket) with pools outside 172.16/12; there is
@@ -160,8 +157,12 @@ inside it: the box gets what a link points to as a regular file or dir
 dangle in the box). A dangling link or a link loop fails the copy, and so
 the boot, naming the path.
 
-A running box keeps what its boot applied: `bento restart` applies a changed
-config (bento doesn't track whether it changed).
+Every exec reads the config: `env` and `env_files` (and the tools' PATH)
+apply at the next exec, also in a running box. The rest applies at a box's
+next boot, so `bento restart` applies it (bento doesn't track whether the
+config changed): `tools` and `copy` at each boot; a boot after what msb sets
+up changed (the image, `files`, `git`, `channels`) recreates the box, which
+resets its rootfs (its data disk and store stay).
 
 Unknown keys fail commands that may boot (125); the others read the config
 only when they need it, and then warn. Keys of earlier versions are unknown
