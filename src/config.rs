@@ -1,11 +1,14 @@
 //! The global config (contracts.md, Global config): parsed strictly, since a
 //! typo must not silently boot a box without a channel or a credential.
 
+use std::fmt;
+use std::marker::PhantomData;
 use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use serde_yaml::Value;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::Deserialize;
 
 use crate::instance::Instance;
 use crate::names;
@@ -137,56 +140,193 @@ pub fn load(instance: &Instance) -> Result<Config> {
     parse(text.as_deref(), instance).with_context(|| format!("config {}", path.display()))
 }
 
+/// The file as written: an unknown key fails, and serde's message names it
+/// by its path (`channels.wok.mode`). The values are checked by `parse`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a mapping")]
+struct File {
+    instance: Option<FileInstance>,
+    disk_gib: Option<u64>,
+    proxy: Option<FileProxy>,
+    #[serde(default)]
+    channels: Pairs<FileChannel>,
+    #[serde(default)]
+    tools: Pairs<String>,
+    #[serde(default)]
+    files: Vec<FileEntry>,
+    #[serde(default)]
+    copy: Vec<FileCopy>,
+    #[serde(default)]
+    env: Pairs<String>,
+    #[serde(default)]
+    env_files: Pairs<String>,
+    #[serde(default)]
+    git: Pairs<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileInstance {
+    prefix: Option<String>,
+    loopback: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileProxy {
+    port: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileChannel {
+    socket: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntry {
+    guest: String,
+    host: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCopy {
+    guest: String,
+    host: String,
+    #[serde(default)]
+    if_missing: bool,
+}
+
+/// A mapping with string keys, in the file's order (a scalar value is its
+/// text: `N: 3` is "3").
+struct Pairs<T>(Vec<(String, T)>);
+
+impl<T> Default for Pairs<T> {
+    fn default() -> Self {
+        Pairs(vec![])
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Pairs<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = Pairs<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a mapping")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> std::result::Result<Pairs<T>, A::Error> {
+                let mut out: Vec<(String, T)> = vec![];
+                while let Some((k, v)) = m.next_entry::<String, T>()? {
+                    if out.iter().any(|(name, _)| *name == k) {
+                        return Err(de::Error::custom(format!("duplicate key `{k}`")));
+                    }
+                    out.push((k, v));
+                }
+                Ok(Pairs(out))
+            }
+        }
+        d.deserialize_map(V(PhantomData))
+    }
+}
+
 /// Parse the config text (None: no file).
 pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
     let home = &instance.user_home;
-    let root = match text {
+    let file: File = match text {
         None if instance.explicit => {
             bail!("missing; BENTO_HOME is set, so it must exist and set `instance`")
         }
         None => return Ok(Config::default()),
-        Some(text) => serde_yaml::from_str::<Value>(text).context("invalid YAML")?,
+        Some(text) => serde_yaml::from_str(text)?,
     };
+    if instance.explicit && file.instance.is_none() {
+        bail!("`instance` must be set when BENTO_HOME is set");
+    }
     let mut config = Config::default();
-    let root = match root {
-        Value::Null => {
-            if instance.explicit {
-                bail!("`instance` must be set when BENTO_HOME is set");
-            }
-            return Ok(config);
+    if let Some(inst) = file.instance {
+        if let Some(p) = inst.prefix {
+            names::check_prefix(&p).map_err(|e| anyhow!(e))?;
+            config.instance.prefix = p;
         }
-        Value::Mapping(m) => m,
-        _ => bail!("expected a mapping at the top"),
-    };
-    let mut saw_instance = false;
-    for (key, value) in root {
-        let key = key_str(&key)?;
-        match key.as_str() {
-            "instance" => {
-                saw_instance = true;
-                config.instance = parse_instance(value)?;
-            }
-            "disk_gib" => {
-                config.disk_gib = value
-                    .as_u64()
-                    .filter(|n| (1..=16 * 1024).contains(n))
-                    .ok_or_else(|| {
-                        anyhow!("disk_gib: expected a whole number of GiB, 1 to 16384")
-                    })?;
-            }
-            "proxy" => config.proxy = parse_proxy(value)?,
-            "channels" => config.channels = parse_channels(value, home)?,
-            "tools" => config.tools = parse_tools(value)?,
-            "files" => config.files = parse_entries("files", value, home)?,
-            "copy" => config.copy = parse_entries("copy", value, home)?,
-            "env" => config.env = parse_env(value)?,
-            "env_files" => config.env_files = parse_env_files(value, home)?,
-            "git" => config.git = parse_git(value, home)?,
-            other => bail!("unknown key `{other}`"),
+        if let Some(l) = inst.loopback {
+            config.instance.loopback = Loopback::parse(&l).context("instance.loopback")?;
         }
     }
-    if instance.explicit && !saw_instance {
-        bail!("`instance` must be set when BENTO_HOME is set");
+    if let Some(n) = file.disk_gib {
+        if !(1..=16 * 1024).contains(&n) {
+            bail!("disk_gib: expected a whole number of GiB, 1 to 16384");
+        }
+        config.disk_gib = n;
+    }
+    if let Some(port) = file.proxy.and_then(|p| p.port) {
+        config.proxy.port = u16::try_from(port)
+            .ok()
+            .filter(|n| *n >= 1024)
+            .ok_or_else(|| anyhow!("proxy.port: expected a port, 1024 to 65535"))?;
+    }
+    for (name, ch) in file.channels.0 {
+        let ok = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            && name.as_bytes()[0].is_ascii_alphanumeric();
+        if !ok {
+            bail!("channels: bad name '{name}' (lowercase letters, digits, '-', '_', at most 32)");
+        }
+        let socket = expand(&format!("channels.{name}.socket"), &ch.socket, home)?;
+        config.channels.push(Channel { name, socket });
+    }
+    config.channels.sort_by(|a, b| a.name.cmp(&b.name));
+    for (name, flake) in file.tools.0 {
+        let ok = !name.is_empty()
+            && name.len() <= 64
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if !ok {
+            bail!("tools: bad name '{name}'");
+        }
+        check_flake_ref(&name, &flake)?;
+        config.tools.push((name, flake));
+    }
+    for (i, e) in file.files.into_iter().enumerate() {
+        config.files.push(entry(
+            &format!("files[{i}]"),
+            &e.guest,
+            &e.host,
+            false,
+            home,
+        )?);
+    }
+    for (i, e) in file.copy.into_iter().enumerate() {
+        let what = format!("copy[{i}]");
+        config
+            .copy
+            .push(entry(&what, &e.guest, &e.host, e.if_missing, home)?);
+    }
+    for (name, value) in file.env.0 {
+        check_env_name("env", &name)?;
+        config.env.push((name, value));
+    }
+    for (name, path) in file.env_files.0 {
+        check_env_name("env_files", &name)?;
+        let path = expand(&format!("env_files.{name}"), &path, home)?;
+        config.env_files.push((name, path));
+    }
+    for (host, path) in file.git.0 {
+        if !is_git_host(&host) {
+            bail!("git: '{host}' is not a host name");
+        }
+        let path = expand(&format!("git.{host}"), &path, home)?;
+        config.git.push((host, path));
     }
     check_overlaps(&config)?;
     for (name, _) in &config.env_files {
@@ -211,65 +351,6 @@ impl Config {
 /// vsock ports for channels start here.
 pub const CHANNEL_PORT_BASE: u32 = 6000;
 
-fn key_str(key: &Value) -> Result<String> {
-    key.as_str()
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("keys must be strings, got {key:?}"))
-}
-
-fn scalar_str(what: &str, v: &Value) -> Result<String> {
-    match v {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Bool(b) => Ok(b.to_string()),
-        _ => bail!("{what}: expected a string"),
-    }
-}
-
-fn mapping(what: &str, v: Value) -> Result<serde_yaml::Mapping> {
-    match v {
-        Value::Mapping(m) => Ok(m),
-        Value::Null => Ok(Default::default()),
-        _ => bail!("{what}: expected a mapping"),
-    }
-}
-
-fn parse_instance(v: Value) -> Result<InstanceConfig> {
-    let mut inst = Config::default().instance;
-    for (key, value) in mapping("instance", v)? {
-        match key_str(&key)?.as_str() {
-            "prefix" => {
-                let p = scalar_str("instance.prefix", &value)?;
-                names::check_prefix(&p).map_err(|e| anyhow!(e))?;
-                inst.prefix = p;
-            }
-            "loopback" => {
-                inst.loopback = Loopback::parse(&scalar_str("instance.loopback", &value)?)
-                    .context("instance.loopback")?
-            }
-            other => bail!("unknown key `instance.{other}`"),
-        }
-    }
-    Ok(inst)
-}
-
-fn parse_proxy(v: Value) -> Result<ProxyConfig> {
-    let mut proxy = Config::default().proxy;
-    for (key, value) in mapping("proxy", v)? {
-        match key_str(&key)?.as_str() {
-            "port" => {
-                proxy.port = value
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .filter(|n| *n >= 1024)
-                    .ok_or_else(|| anyhow!("proxy.port: expected a port, 1024 to 65535"))?
-            }
-            other => bail!("unknown key `proxy.{other}`"),
-        }
-    }
-    Ok(proxy)
-}
-
 /// `~` and `~/…` are the host's HOME; anything else must be absolute. `..`
 /// is refused, `.` and repeated slashes are dropped.
 pub fn expand(what: &str, path: &str, home: &Path) -> Result<PathBuf> {
@@ -290,56 +371,6 @@ pub fn expand(what: &str, path: &str, home: &Path) -> Result<PathBuf> {
             Component::CurDir => {}
             c => out.push(c),
         }
-    }
-    Ok(out)
-}
-
-fn parse_channels(v: Value, home: &Path) -> Result<Vec<Channel>> {
-    let mut out = Vec::new();
-    for (key, value) in mapping("channels", v)? {
-        let name = key_str(&key)?;
-        let ok = !name.is_empty()
-            && name.len() <= 32
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-            && name.as_bytes()[0].is_ascii_alphanumeric();
-        if !ok {
-            bail!("channels: bad name '{name}' (lowercase letters, digits, '-', '_', at most 32)");
-        }
-        let mut socket = None;
-        for (k, v) in mapping(&format!("channels.{name}"), value)? {
-            match key_str(&k)?.as_str() {
-                "socket" => {
-                    let s = scalar_str(&format!("channels.{name}.socket"), &v)?;
-                    socket = Some(expand(&format!("channels.{name}.socket"), &s, home)?);
-                }
-                other => bail!("unknown key `channels.{name}.{other}`"),
-            }
-        }
-        let socket = socket.ok_or_else(|| anyhow!("channels.{name}: `socket` is missing"))?;
-        out.push(Channel { name, socket });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
-}
-
-fn parse_tools(v: Value) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for (key, value) in mapping("tools", v)? {
-        let name = key_str(&key)?;
-        let ok = !name.is_empty()
-            && name.len() <= 64
-            && name.as_bytes()[0].is_ascii_alphanumeric()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if !ok {
-            bail!("tools: bad name '{name}'");
-        }
-        let flake = scalar_str(&format!("tools.{name}"), &value)?;
-        check_flake_ref(&name, &flake)?;
-        out.push((name, flake));
     }
     Ok(out)
 }
@@ -369,43 +400,20 @@ pub fn check_flake_ref(name: &str, flake: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_entries(what: &str, v: Value, home: &Path) -> Result<Vec<Entry>> {
-    let list = match v {
-        Value::Sequence(s) => s,
-        Value::Null => vec![],
-        _ => bail!("{what}: expected a list of {{guest, host}}"),
-    };
-    let mut out = Vec::new();
-    for (i, item) in list.into_iter().enumerate() {
-        let (mut guest, mut host, mut if_missing) = (None, None, false);
-        for (k, v) in mapping(&format!("{what}[{i}]"), item)? {
-            match key_str(&k)?.as_str() {
-                "guest" => guest = Some(scalar_str(&format!("{what}[{i}].guest"), &v)?),
-                "host" => host = Some(scalar_str(&format!("{what}[{i}].host"), &v)?),
-                "if_missing" if what == "copy" => {
-                    if_missing = v
-                        .as_bool()
-                        .ok_or_else(|| anyhow!("{what}[{i}].if_missing: expected true or false"))?
-                }
-                other => bail!("unknown key `{what}[{i}].{other}`"),
-            }
-        }
-        let guest = guest.ok_or_else(|| anyhow!("{what}[{i}]: `guest` is missing"))?;
-        let host = host.ok_or_else(|| anyhow!("{what}[{i}]: `host` is missing"))?;
-        let guest_path = expand(&format!("{what}[{i}].guest"), &guest, home)?;
-        check_guest_path(&format!("{what}[{i}].guest"), &guest_path, home)?;
-        let guest = guest_path
-            .to_str()
-            .ok_or_else(|| anyhow!("{what}[{i}].guest: not UTF-8"))?
-            .to_string();
-        let host = expand(&format!("{what}[{i}].host"), &host, home)?;
-        out.push(Entry {
-            guest,
-            host,
-            if_missing,
-        });
-    }
-    Ok(out)
+/// A `files` or `copy` entry, its paths expanded and checked.
+fn entry(what: &str, guest: &str, host: &str, if_missing: bool, home: &Path) -> Result<Entry> {
+    let guest_path = expand(&format!("{what}.guest"), guest, home)?;
+    check_guest_path(&format!("{what}.guest"), &guest_path, home)?;
+    let guest = guest_path
+        .to_str()
+        .ok_or_else(|| anyhow!("{what}.guest: not UTF-8"))?
+        .to_string();
+    let host = expand(&format!("{what}.host"), host, home)?;
+    Ok(Entry {
+        guest,
+        host,
+        if_missing,
+    })
 }
 
 /// Guest paths bento itself owns or that would hide the data disk.
@@ -452,50 +460,14 @@ fn check_overlaps(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn parse_env(v: Value) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for (key, value) in mapping("env", v)? {
-        let name = env_name("env", &key)?;
-        out.push((name.clone(), scalar_str(&format!("env.{name}"), &value)?));
-    }
-    Ok(out)
-}
-
-fn env_name(what: &str, key: &Value) -> Result<String> {
-    let name = key_str(key)?;
-    if !names::is_env_name(&name) {
+fn check_env_name(what: &str, name: &str) -> Result<()> {
+    if !names::is_env_name(name) {
         bail!("{what}: '{name}' is not an env name");
     }
-    if names::is_reserved_env(&name) {
+    if names::is_reserved_env(name) {
         bail!("{what}: {name} is set by bento");
     }
-    Ok(name)
-}
-
-fn parse_env_files(v: Value, home: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = Vec::new();
-    for (key, value) in mapping("env_files", v)? {
-        let name = env_name("env_files", &key)?;
-        let path = scalar_str(&format!("env_files.{name}"), &value)?;
-        out.push((
-            name.clone(),
-            expand(&format!("env_files.{name}"), &path, home)?,
-        ));
-    }
-    Ok(out)
-}
-
-fn parse_git(v: Value, home: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = Vec::new();
-    for (key, value) in mapping("git", v)? {
-        let host = key_str(&key)?;
-        if !is_git_host(&host) {
-            bail!("git: '{host}' is not a host name");
-        }
-        let path = scalar_str(&format!("git.{host}"), &value)?;
-        out.push((host.clone(), expand(&format!("git.{host}"), &path, home)?));
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// `host` or `host:port`, letters, digits, '.' and '-'.
@@ -607,10 +579,22 @@ git:
 
     #[test]
     fn unknown_keys_fail() {
-        assert!(err("chanels: {}").contains("unknown key `chanels`"));
-        assert!(err("instance: {prefx: a-}").contains("instance.prefx"));
-        assert!(err("channels: {a: {socket: /s, mode: x}}").contains("channels.a.mode"));
-        assert!(err("files: [{guest: /a, host: /b, ro: true}]").contains("files[0].ro"));
+        for (text, want) in [
+            ("chanels: {}", "unknown field `chanels`"),
+            ("instance: {prefx: a-}", "instance: unknown field `prefx`"),
+            (
+                "channels: {a: {socket: /s, mode: x}}",
+                "channels.a: unknown field `mode`",
+            ),
+            (
+                "files: [{guest: /a, host: /b, ro: true}]",
+                "files[0]: unknown field `ro`",
+            ),
+            ("env: {A: x, A: y}", "env: duplicate key `A`"),
+        ] {
+            let e = err(text);
+            assert!(e.contains(want), "{text}: {e}");
+        }
     }
 
     #[test]
@@ -623,7 +607,7 @@ git:
             ("disk_gib: 0", "disk_gib"),
             ("proxy: {port: 80}", "proxy.port"),
             ("proxy: {port: x}", "proxy.port"),
-            ("proxy: {bind: 0.0.0.0}", "proxy.bind"),
+            ("proxy: {bind: 0.0.0.0}", "proxy: unknown field `bind`"),
             ("disk_gib: -1", "disk_gib"),
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),
@@ -648,13 +632,16 @@ git:
             ("files: [{guest: /a}]", "host"),
             (
                 "files: [{guest: /a, host: /x, if_missing: true}]",
-                "files[0].if_missing",
+                "files[0]: unknown field `if_missing`",
             ),
             (
                 "copy: [{guest: /a, host: /x, if_missing: 1}]",
-                "true or false",
+                "copy[0].if_missing: invalid type",
             ),
-            ("files: {guest: /a}", "list"),
+            (
+                "files: {guest: /a}",
+                "files: invalid type: map, expected a sequence",
+            ),
             ("files: [{guest: /nix/x, host: /x}]", "bento's"),
             ("files: [{guest: /bento/data/home, host: /x}]", "bento's"),
             (
@@ -664,8 +651,8 @@ git:
             ("files: [{guest: /workspace, host: /x}]", "data disk"),
             ("files: [{guest: '~', host: /x}]", "data disk"),
             ("copy: [{guest: /, host: /x}]", "data disk"),
-            ("[1, 2]", "mapping"),
-            (": :", "YAML"),
+            ("[1, 2]", "expected a mapping"),
+            (": :", "while parsing"),
         ] {
             let e = err(text);
             assert!(e.contains(want), "{text}: {e}");
