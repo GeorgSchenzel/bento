@@ -1,9 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use microsandbox::sandbox::Sandbox;
 
-/// FNV-1a: a stable fingerprint for sandbox labels (std's hasher may change
+/// FNV-1a: a stable fingerprint for a box's spec (std's hasher may change
 /// between Rust releases; a changed fingerprint recreates a sandbox).
 pub fn fingerprint(parts: &[&str]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -30,15 +29,6 @@ pub fn host_dns() -> Option<String> {
         })
         .collect();
     (!servers.is_empty()).then(|| servers.join(" "))
-}
-
-/// Label value of an existing sandbox, if it has one. Reading the config
-/// (a lookup in msb's database) may fail: that is an error, never "no label".
-pub async fn label(sb: &Sandbox, key: &str) -> Result<Option<String>> {
-    let config = sb.config().await.context("reading the sandbox's config")?;
-    Ok(config
-        .local_spec()
-        .and_then(|spec| spec.labels.get(key).cloned()))
 }
 
 /// Write a file through a temp file and a rename, so readers never see half.

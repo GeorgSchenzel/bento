@@ -61,12 +61,9 @@
               procps
               util-linux # mount, findmnt, setsid for the boot script
               cacert # git and nix over https
-              devenv
               docker # a dockerd per cell; includes compose and buildx
               git
-              just
-              python3
-              uv
+              python3 # bento-proxy; on PATH for the box's own use too
               socat # channel shims
               ncurses # terminfo for the host's TERM
               iproute2 # cells' namespaces and veths, `ss` for their ports

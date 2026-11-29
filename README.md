@@ -41,8 +41,8 @@ bento gc <name>                          collect the garbage of the box's nix st
 ```
 
 `cell ls` lists a stopped box's cells from its record on the host
-(`box.json`), written at `cell create` and `cell rm`; a running box is asked,
-and the record is brought in line with what it says. `down` only says the
+(`box.json`), written at `cell create` and `cell rm`; a running box is
+asked. `down` only says the
 box is not running: a cell has no stopped state of its own. `--json`:
 `[{"name","dir","state"}]`. `cell ports` lists what listens in the cell's
 network namespace right now (IPv4 and IPv6 merged, each port once, sorted;
@@ -61,7 +61,7 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   tools (`tools/flake.nix`, what bento itself needs in a box, by
   `tools/bootstrap.sh`; the first boot
   downloads about 1 GB, the store starts at about 3 GB) and each config tool
-  (`tools:`, refs the box can fetch, never a host path), each with its GC root;
+  (`tools:`, flake refs the box can fetch: it sees no host path), each with its GC root;
   a tool removed from the config loses its root at the next boot. Nothing is
   collected by itself: `bento gc` frees what no root holds. A recreate keeps
   the store; `rm` deletes it.
@@ -132,9 +132,11 @@ programs.bento = {
   enable = true;
   settings = {
     channels.wok.socket = "~/.local/share/wok/wok.sock";
+    # token files by path only (e.g. sops-nix's); a missing one is a warning
+    git."github.com" = "~/.config/sops-nix/secrets/git/github-com";
+    # whatever else a box should have on PATH, each a flake ref
+    tools.just = "github:NixOS/nixpkgs/<rev>#just";
   };
-  # token files by path only (e.g. sops-nix's); a missing one is a warning
-  git."github.com" = "~/.config/sops-nix/secrets/git/github-com";
   agents.claude = {
     enable = true;                # tool, managed settings, a token per account
     accounts.main = "~/.config/sops-nix/secrets/bento/claude-token";

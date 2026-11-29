@@ -473,11 +473,6 @@ s_cells() {
     check "after a restart: $c's images" test "$(cell_out p0-a $c -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
     check "after a restart: $c's DNS and HTTPS" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
   done
-  # a record that drifted (or one from before bento kept cells in it): the
-  # next listing of the running box corrects it
-  python3 -c "import json, sys; p = sys.argv[1]; r = json.load(open(p)); r.pop('cells', None); json.dump(r, open(p, 'w'))" "$BH/boxes/p0-a/box.json"
-  "$B" cell ls p0-a >/dev/null 2>&1
-  check "cell ls of a running box fills the box's record" sh -c "python3 -c \"import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['cells'])\" | grep -q \"'one', 'two'\""
   expect_code "stop the box" 0 bento stop p0-a
   check "cell ls of a stopped box: its cells down, without booting it" sh -c "'$B' cell ls p0-a --json | grep -q '{\"name\":\"one\",\"dir\":\"/workspace/one\",\"state\":\"down\"},{\"name\":\"two\",\"dir\":\"/workspace/two\",\"state\":\"down\"}' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
   check "... in plain text" sh -c "'$B' cell ls p0-a | tr '\n' ' ' | grep -q 'one  down  /workspace/one two  down  /workspace/two '"

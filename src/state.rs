@@ -1,6 +1,6 @@
 //! bento's record of each box, under `$BENTO_HOME/boxes/<name>/`: `box.json`
-//! (its address, its cells' names, the host's DNS at its last boot) and
-//! `disk.img`, its data disk. The box itself never sees this dir.
+//! (its address, its cells' names, the host's DNS at its last boot), `spec`
+//! (what its sandbox was made with) and `disk.img`, its data disk. The box itself never sees this dir.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -17,6 +17,8 @@ use crate::util;
 
 pub const RECORD: &str = "box.json";
 pub const DISK: &str = "disk.img";
+/// The spec its msb sandbox was made with (boxes::spec_of).
+pub const SPEC: &str = "spec";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoxState {
@@ -25,9 +27,8 @@ pub struct BoxState {
     /// and `ls` work even when the config doesn't parse.
     pub msb_name: String,
     pub ip: Ipv4Addr,
-    /// Its cells' names, sorted: written at `cell create` and `cell rm`, and
-    /// brought in line with the box (the truth) whenever `cell ls` finds it
-    /// running. What `cell ls` lists while it is stopped.
+    /// Its cells' names, sorted: written at `cell create` and `cell rm`. What
+    /// `cell ls` lists while it is stopped (a running box is asked).
     #[serde(default)]
     pub cells: Vec<String>,
     /// The host's DNS servers as msb handed them to the box at its last boot
@@ -125,16 +126,6 @@ impl Lock {
     /// exec and enter hold it while they make sure the box runs.
     pub fn box_lock(instance: &Instance, name: &str) -> Result<Lock> {
         Self::take(instance, &format!("box-{name}"))
-    }
-
-    /// A box's lock when no one holds it right now.
-    pub fn try_box_lock(instance: &Instance, name: &str) -> Result<Option<Lock>> {
-        let file = lock_file(instance, &format!("box-{name}"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Lock { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(e).context("checking a box lock"),
-        }
     }
 
     /// The instance lock: name and address allocation.
@@ -245,27 +236,4 @@ pub mod tests {
         assert_eq!(pick_ip(&range, &used), None);
     }
 
-    /// Whether a box's lock is free, waiting up to 2 s: a child another test
-    /// forks holds a copy of every fd (and so the lock) until its exec
-    /// closes them (they are close-on-exec).
-    fn soon_free(i: &Instance, name: &str) -> bool {
-        (0..200).any(|_| {
-            let free = Lock::try_box_lock(i, name).unwrap().is_some();
-            if !free {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            free
-        })
-    }
-
-    #[test]
-    fn box_lock_is_exclusive() {
-        let s = Scratch::new("lock");
-        assert!(soon_free(&s.0, "a"));
-        let held = Lock::box_lock(&s.0, "a").unwrap();
-        assert!(Lock::try_box_lock(&s.0, "a").unwrap().is_none());
-        assert!(soon_free(&s.0, "b"));
-        drop(held);
-        assert!(soon_free(&s.0, "a"));
-    }
 }

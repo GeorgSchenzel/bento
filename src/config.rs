@@ -258,7 +258,6 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
         if !ok {
             bail!("tools: bad name '{name}'");
         }
-        check_flake_ref(&name, &flake)?;
         config.tools.push((name, flake));
     }
     for (i, e) in file.copy.into_iter().enumerate() {
@@ -336,31 +335,6 @@ pub fn expand(what: &str, path: &str, home: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
-}
-
-/// A pinned flake ref the box can fetch itself: never a local path (a box
-/// sees no host paths) and never something `nix build` reads as a flag.
-pub fn check_flake_ref(name: &str, flake: &str) -> Result<()> {
-    if flake.is_empty() || flake.starts_with('-') || flake.chars().any(char::is_whitespace) {
-        bail!("tools.{name}: '{flake}' is not a flake ref");
-    }
-    for local in [
-        "/",
-        ".",
-        "~",
-        "path:",
-        "file:",
-        "git+file:",
-        "tarball+file:",
-    ] {
-        if flake.starts_with(local) {
-            bail!("tools.{name}: '{flake}' is a local path; a box only builds refs it can fetch");
-        }
-    }
-    if !flake.contains('#') {
-        bail!("tools.{name}: '{flake}' names no package (expected <flake>#<package>)");
-    }
-    Ok(())
 }
 
 /// Guest paths bento itself owns or that would hide the data disk.
@@ -549,12 +523,6 @@ git:
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),
             ("channels: {a: {socket: rel}}", "absolute"),
-            ("tools: {x: /home/u/flake#x}", "local path"),
-            ("tools: {x: path:/a#x}", "local path"),
-            ("tools: {x: ./a#x}", "local path"),
-            ("tools: {x: --impure}", "flake ref"),
-            ("tools: {x: 'github:a/b#x --x'}", "flake ref"),
-            ("tools: {x: github:a/b}", "no package"),
             ("tools: {'../x': github:a/b#c}", "bad name"),
             ("env: {PATH: /x}", "set by bento"),
             ("env: {BENTO_X: /x}", "set by bento"),

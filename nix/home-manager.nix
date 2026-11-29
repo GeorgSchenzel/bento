@@ -51,21 +51,6 @@ let
   );
 in
 {
-  imports = [
-    (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "claude" "tokenFile" ]
-      "Use programs.bento.agents.claude.accounts.<name> = <token file>."
-    )
-    (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "claude" "hostConfig" ]
-      "Boxes get no host agent config; set claude's model with agents.claude.model."
-    )
-    (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "opencode" "authFile" ]
-      "opencode 2.x ignores a copied auth.json; use agents.opencode.apiKeyFiles.<provider> = <key file>."
-    )
-    (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "opencode" "hostConfig" ]
-      "Boxes get no host agent config; use agents.opencode.settings (e.g. config.programs.opencode.settings)."
-    )
-  ];
-
   options.programs.bento = {
     enable = lib.mkEnableOption "bento";
 
@@ -86,23 +71,9 @@ in
       example = lib.literalExpression ''
         {
           channels.wok.socket = "~/.local/share/wok/wok.sock";
-        }
-      '';
-    };
-
-    git = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
-      default = { };
-      description = ''
-        A token file per git host (the global config's `git`), for https
-        clones and pushes in every box. Paths outside the nix store (e.g.
-        sops-nix's), `~` is HOME; only the path goes into the config. A missing
-        file is a warning at boot: that host gets no credentials.
-      '';
-      example = lib.literalExpression ''
-        {
-          "github.com" = "~/.config/sops-nix/secrets/git/github-com";
-          "gitlab.com" = "~/.config/sops-nix/secrets/git/gitlab-com";
+          # a token file per git host, by path only (e.g. sops-nix's)
+          git."github.com" = "~/.config/sops-nix/secrets/git/github-com";
+          tools.just = "github:NixOS/nixpkgs/<rev>#just";
         }
       '';
     };
@@ -212,7 +183,6 @@ in
         home.packages = lib.mkIf supported [ cfg.package ];
         xdg.configFile."bento/config.yaml".source = yaml.generate "bento-config.yaml" cfg.settings;
       }
-      (lib.mkIf (cfg.git != { }) { programs.bento.settings.git = cfg.git; })
       (lib.mkIf claude.enable {
         programs.bento.settings = {
           tools.claude = claude.tool;

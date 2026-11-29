@@ -1,7 +1,7 @@
 //! Box lifecycle (contracts.md, Commands): create, start, restart, stop, rm,
 //! ls, and the boot path every booting command goes through.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +45,14 @@ fn load_config(instance: &Instance) -> Result<Config> {
 
 fn load_box(instance: &Instance, name: &str) -> Result<BoxState> {
     state::load(instance, name)?.ok_or_else(|| fail::no_box(name))
+}
+
+/// A box's lock and, under it, its record: how every command that changes a
+/// box starts.
+fn locked(instance: &Instance, name: &str) -> Result<(Lock, BoxState)> {
+    names::check_box(name)?;
+    let lock = Lock::box_lock(instance, name)?;
+    Ok((lock, load_box(instance, name)?))
 }
 
 /// The box's msb sandbox, looked up (never started). msb 0.8.3 has no
@@ -165,33 +173,16 @@ fn check_host() -> Result<()> {
 /// `start`: boots a stopped box; on a running one warns when its DNS is
 /// stale, and does nothing.
 pub async fn start(instance: &Instance, name: &str) -> Result<()> {
-    names::check_box(name)?;
-    load_box(instance, name)?;
-    let config = load_config(instance)?;
-    let _lock = Lock::box_lock(instance, name)?;
-    let mut st = load_box(instance, name)?;
-    match running_handle(&st).await? {
-        Some(sb) => {
-            if !initialized(&sb).await {
-                init(instance, &config, &mut st, &sb).await?;
-            }
-            warn_dns(&st);
-        }
-        None => {
-            // a detached sandbox: dropping it leaves it running
-            let _ = boot(instance, &config, &mut st).await?;
-        }
-    }
+    // a detached sandbox: dropping it leaves it running
+    let (_, st, ..) = ensure_booted(instance, name).await?;
+    warn_dns(&st);
     Ok(())
 }
 
 /// `restart`: stop, then start; a stopped box just starts.
 pub async fn restart(instance: &Instance, name: &str) -> Result<()> {
-    names::check_box(name)?;
-    load_box(instance, name)?;
+    let (_lock, mut st) = locked(instance, name)?;
     let config = load_config(instance)?;
-    let _lock = Lock::box_lock(instance, name)?;
-    let mut st = load_box(instance, name)?;
     if let Some(sb) = running_handle(&st).await? {
         halt(&st, Some(&sb)).await?;
     }
@@ -220,11 +211,8 @@ pub async fn ensure_running(
     name: &str,
     no_start: bool,
 ) -> Result<(Sandbox, Config)> {
-    names::check_box(name)?;
-    load_box(instance, name)?;
+    let (_lock, mut st) = locked(instance, name)?;
     let config = load_config(instance)?;
-    let _lock = Lock::box_lock(instance, name)?;
-    let mut st = load_box(instance, name)?;
     if let Some(sb) = running_handle(&st).await? {
         return Ok((sb, config));
     }
@@ -238,17 +226,15 @@ pub async fn ensure_running(
     Ok((sb, config))
 }
 
-/// A running box that has booted, with its lock: for the cell commands,
-/// which change the box's cells while it must stay up.
+/// A running box that has booted, with its lock (the cell commands change
+/// the box's cells while it must stay up): a stopped one boots, one whose
+/// boot didn't finish finishes it.
 pub async fn ensure_booted(
     instance: &Instance,
     name: &str,
 ) -> Result<(Sandbox, BoxState, Config, Lock)> {
-    names::check_box(name)?;
-    load_box(instance, name)?;
+    let (lock, mut st) = locked(instance, name)?;
     let config = load_config(instance)?;
-    let lock = Lock::box_lock(instance, name)?;
-    let mut st = load_box(instance, name)?;
     let sb = match running_handle(&st).await? {
         Some(sb) => {
             if !initialized(&sb).await {
@@ -273,26 +259,6 @@ pub async fn if_running(instance: &Instance, name: &str) -> Result<(BoxState, Op
 }
 
 // -------------------------------------------------------------------- boot
-
-/// What a boot does with the box's msb sandbox.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Plan {
-    /// None yet (a new box, or one whose sandbox is gone).
-    Create,
-    /// The spec changed (what msb sets up: the image, mounts, channels, the
-    /// published port): a new sandbox, same disk. The rest of the config
-    /// applies at each boot or exec and never recreates a box.
-    Recreate,
-    Start,
-}
-
-pub fn plan(existing_spec: Option<Option<&str>>, want_spec: &str) -> Plan {
-    match existing_spec {
-        None => Plan::Create,
-        Some(label) if label != Some(want_spec) => Plan::Recreate,
-        Some(_) => Plan::Start,
-    }
-}
 
 /// The disk image, formatted if it doesn't exist yet. An existing one is
 /// never touched: it is the box's workspace.
@@ -343,52 +309,38 @@ fn spec_of(m: &Mounts) -> String {
     util::fingerprint(&[IMAGE, &desc])
 }
 
-/// msb fails a boot on a host port that is taken: say which, before.
-fn check_port(ip: Ipv4Addr, port: u16) -> Result<()> {
-    TcpListener::bind((ip, port)).map(drop).map_err(|e| {
-        fail(
-            fail::OTHER,
-            format!("host port {ip}:{port} is busy: {e}; the box publishes its proxy there"),
-        )
-    })
-}
-
-/// The full start path: disk, the msb sandbox (created, recreated or
-/// started), then `init`. A failed boot leaves the box stopped, so the next
+/// The full start path: disk, the msb sandbox (started when it is there and
+/// was made with today's spec; else made, in place of an old one: what msb
+/// sets up changed, the image, the channels, the published port; the rest of
+/// the config applies at each boot or exec and never recreates a box), then
+/// `init`. A failed boot leaves the box stopped, so the next
 /// boot starts over.
 async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result<Sandbox> {
     let disk = st.disk(instance);
     ensure_disk(&disk, config.disk_gib)?;
     let m = mounts(config, &disk)?;
     let want = spec_of(&m);
-    check_port(st.ip, guest::PROXY_PORT)?;
-    let existing = handle(&st.msb_name).await?;
-    let label = match &existing {
-        Some(h) => Some(
-            util::label(h, "bento.spec")
-                .await
-                .with_context(|| format!("looking up box '{}'", st.name))?,
-        ),
-        None => None,
-    };
-    let sb = match plan(label.as_ref().map(|l| l.as_deref()), &want) {
-        Plan::Start => Sandbox::start_detached(&st.msb_name)
+    // the spec its sandbox was made with, written once it was
+    let spec_file = instance.box_dir(&st.name).join(state::SPEC);
+    let same = std::fs::read_to_string(&spec_file).is_ok_and(|made| made == want);
+    let sb = match handle(&st.msb_name).await? {
+        Some(_) if same => Sandbox::start_detached(&st.msb_name)
             .await
             .with_context(|| format!("starting box '{}'", st.name))?,
-        p => {
+        existing => {
             if let Some(h) = existing {
-                if p == Plan::Recreate {
-                    eprintln!(
-                        "bento: box '{}': recreating (its spec changed; the data disk stays)",
-                        st.name
-                    );
-                }
+                eprintln!(
+                    "bento: box '{}': recreating (its spec changed; the data disk stays)",
+                    st.name
+                );
                 let _ = h.stop().await;
                 Sandbox::remove(&st.msb_name)
                     .await
                     .with_context(|| format!("removing the old sandbox of box '{}'", st.name))?;
             }
-            create_sandbox(st, &m, &want).await?
+            let sb = create_sandbox(st, &m).await?;
+            util::write_atomic(&spec_file, want.as_bytes())?;
+            sb
         }
     };
     if let Err(e) = init(instance, config, st, &sb).await {
@@ -400,15 +352,13 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     Ok(sb)
 }
 
-async fn create_sandbox(st: &BoxState, m: &Mounts, spec: &str) -> Result<Sandbox> {
+async fn create_sandbox(st: &BoxState, m: &Mounts) -> Result<Sandbox> {
     let mut b = Sandbox::builder(st.msb_name.clone())
         .image(IMAGE)
         .user("0:0")
         .cpus(CPUS)
         .memory(MEMORY_MIB)
         .workdir("/")
-        .label("bento.box", st.name.clone())
-        .label("bento.spec", spec)
         // the internet and msb's DNS; never the host's own services
         .network(|n| n.policy(NetworkPolicy::from_profiles([NetworkProfile::Public])))
         .volume(guest::DATA, |v| v.disk(&m.disk).fstype("ext4"));
@@ -596,10 +546,7 @@ async fn halt(st: &BoxState, sb: Option<&Sandbox>) -> Result<()> {
 }
 
 pub async fn stop(instance: &Instance, name: &str) -> Result<()> {
-    names::check_box(name)?;
-    load_box(instance, name)?;
-    let _lock = Lock::box_lock(instance, name)?;
-    let st = load_box(instance, name)?;
+    let (_lock, st) = locked(instance, name)?;
     if let Some(sb) = running_handle(&st).await? {
         halt(&st, Some(&sb)).await?;
     }
@@ -671,14 +618,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boot_plans() {
-        assert_eq!(plan(None, "s"), Plan::Create);
-        assert_eq!(plan(Some(Some("s")), "s"), Plan::Start);
-        assert_eq!(plan(Some(Some("old")), "s"), Plan::Recreate);
-        assert_eq!(plan(Some(None), "s"), Plan::Recreate);
-    }
-
-    #[test]
     fn the_data_disk_is_never_reformatted() {
         let d = std::env::temp_dir().join(format!("bento-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -699,26 +638,6 @@ mod tests {
         ensure_disk(&disk, 64).unwrap();
         assert_eq!(std::fs::read(&disk).unwrap(), b"workspace");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_busy_proxy_port_is_said_before_the_boot() {
-        let ip = Ipv4Addr::new(127, 0, 0, 1);
-        let taken = TcpListener::bind((ip, 0)).unwrap();
-        let port = taken.local_addr().unwrap().port();
-        let err = check_port(ip, port).unwrap_err();
-        assert_eq!(fail::code_of(&err), fail::OTHER);
-        assert!(format!("{err:#}").contains("publishes its proxy"));
-        drop(taken);
-        // a child another test forks holds a copy of the socket until its
-        // exec closes it (close-on-exec): wait that out
-        assert!((0..200).any(|_| {
-            let free = check_port(ip, port).is_ok();
-            if !free {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            free
-        }));
     }
 
     #[test]

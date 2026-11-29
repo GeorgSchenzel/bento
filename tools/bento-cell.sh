@@ -6,7 +6,6 @@
 #   bento-cell boot                   at every boot: NAT, the resolver, the proxy, every cell with a record,
 #                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
-#   bento-cell up <cell>              (re)make its namespace, veth, cgroups and docker socket
 #   bento-cell enter <cell>           make sure it's up, before each `exec --cell` (bento-run)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
@@ -59,15 +58,12 @@ need() {
 }
 alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
 
-# One lock for every change to the cells. Children re-run with
-# BENTO_CELL_LOCKED set don't take it again; daemons started under it get
+# One lock for every change to the cells; daemons started under it get
 # `9>&-` so they never hold it.
 lock() {
-  [ -n "${BENTO_CELL_LOCKED:-}" ] && return 0
   mkdir -p "$RUN"
   exec 9>"$RUN.lock"
   flock 9
-  export BENTO_CELL_LOCKED=1
 }
 
 names() {
@@ -181,6 +177,9 @@ docker_wait() {
   die "cell $c: its docker socket didn't appear (see $RUN/$c/dockerd.log)"
 }
 
+# (Re)make a cell's namespace, veth, cgroups and docker socket. Where its
+# failure is handled it runs as `(up "$c") &` and is waited for: in a `||` or
+# an `if`, a failed step would not end it.
 up() {
   local c=$1 n h
   n=$(cat "$CELLS/$c/index")
@@ -265,13 +264,15 @@ cmd=${1:-}
 case $cmd in
   boot)
     mkdir -p "$RUN" "$CELLS"
+    lock
     nat
     resolver
     proxy
     # a cell that doesn't come up doesn't fail the boot: its next exec tries
     # again and says why
     for c in $(names); do
-      "$0" up "$c" || echo "bento-cell: cell $c didn't come up" >&2
+      (up "$c") &
+      wait $! || echo "bento-cell: cell $c didn't come up" >&2
     done
     # a connection to its socket makes a cell's waiter its dockerd: where
     # docker was used, containers with a restart policy come back by themselves
@@ -293,15 +294,11 @@ case $cmd in
     if [ $# -gt 0 ]; then printf '%s\0' "$@" >"$CELLS/$c/env"; else : >"$CELLS/$c/env"; fi
     echo "$n" >"$CELLS/$c/index.new"
     mv "$CELLS/$c/index.new" "$CELLS/$c/index"
-    if ! "$0" up "$c"; then
+    (up "$c") &
+    if ! wait $!; then
       remove "$c"
       die "cell '$c' didn't come up; nothing of it is left"
     fi
-    ;;
-  up)
-    need "${1:-}"
-    lock
-    up "$1"
     ;;
   enter)
     need "${1:-}"
@@ -381,6 +378,6 @@ case $cmd in
     kill -KILL -1 2>/dev/null || true
     ;;
   *)
-    die "usage: bento-cell boot|create|up|enter|stop|rm|ls|ports|halt …"
+    die "usage: bento-cell boot|create|enter|stop|rm|ls|ports|halt …"
     ;;
 esac

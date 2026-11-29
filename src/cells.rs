@@ -103,14 +103,11 @@ pub struct CellView {
     pub state: &'static str,
 }
 
-/// `cell ls`: never boots the box. A running box's cells are what it says,
-/// and its record is brought in line with that (unless another command
-/// holds the box's lock: that one writes the record); a stopped box's are
-/// its record's.
+/// `cell ls`: never boots the box. A running box's cells are what it says;
+/// a stopped box's are its record's.
 pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
     names::check_box(box_name)?;
-    let lock = Lock::try_box_lock(instance, box_name)?;
-    let (mut st, sb) = boxes::if_running(instance, box_name).await?;
+    let (st, sb) = boxes::if_running(instance, box_name).await?;
     let Some(sb) = sb else {
         return Ok(views(&st.cells, "down"));
     };
@@ -121,10 +118,6 @@ pub async fn ls(instance: &Instance, box_name: &str) -> Result<Vec<CellView>> {
         .map(str::to_string)
         .collect();
     cells.sort();
-    if lock.is_some() && cells != st.cells {
-        st.cells.clone_from(&cells);
-        state::save(instance, &st)?;
-    }
     Ok(views(&cells, "up"))
 }
 
