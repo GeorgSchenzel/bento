@@ -109,8 +109,8 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   `127.0.0.1:<port>` in the cell's namespace (loopback-only dev servers
   too), websockets included; `<cell>` is the cell's whole name. Unknown
   names are a 404, a port nobody listens on a 502. In the box `*.stew` resolves to the
-  proxy (the in-box resolver); on the host bento sets up no DNS: map `.stew`
-  to the box's address yourself (`curl --resolve` will do).
+  proxy (the in-box resolver); on the host bento sets up no DNS (`curl
+  --resolve` will do; for a browser: Install, clean URLs).
 - **Channels**: a vsock route per global channel, offered in the box as
   `/run/bento/<name>.sock` by a socat shim started at each boot.
 - **exec** runs every command through `bento-run` (`tools/bento-run.c`), so a
@@ -146,6 +146,53 @@ What must outlive a reboot (with impermanence: persist it):
   your secrets tool puts them.
 
 Not needed: `~/.config/bento/config.yaml` (home-manager writes it).
+
+**Clean URLs** (recommended): for `http://<port>.<cell>.stew/` in a
+browser on the host, pin the box's address and drop the port from the URLs
+(`programs.bento.settings`: `boxes.stews.ip = "127.77.0.10"; url_port =
+80;`, Config), then on NixOS send `*.stew` to that address and its port 80
+to the proxy's 7080. `/etc/hosts` has no wildcards, so a local dnsmasq
+answers `.stew` and forwards the rest. Not tested on a live system:
+
+```nix
+services.dnsmasq = {
+  enable = true;
+  settings = {
+    address = "/stew/127.77.0.10";        # *.stew → the box
+    server = [ "9.9.9.9" "1.1.1.1" ];     # every other name
+    no-resolv = true;                     # not /etc/resolv.conf: that is itself
+    listen-address = "127.0.0.1";
+    bind-interfaces = true;
+  };
+};
+networking.nameservers = [ "127.0.0.1" ];
+# port 80 of the box's address → 7080, for the host's own connections (nat
+# output); `redirect` would send them to 127.0.0.1, where nothing listens
+networking.nftables = {
+  enable = true;
+  tables.bento = {
+    family = "ip";
+    content = ''
+      chain output {
+        type nat hook output priority dstnat; policy accept;
+        ip daddr 127.77.0.10 tcp dport 80 dnat to 127.77.0.10:7080
+      }
+    '';
+  };
+};
+```
+
+The rule is the alternative to lowering `net.ipv4.ip_unprivileged_port_start`
+so that port 80 itself could be published (bento publishes 7080); with iptables,
+`networking.firewall.extraCommands` takes `iptables -t nat -A OUTPUT -d
+127.77.0.10 -p tcp --dport 80 -j DNAT --to-destination 127.77.0.10:7080`.
+With systemd-resolved or NetworkManager, keep their resolver and send only
+`stew` to this dnsmasq with a per-domain rule (resolved's routing domain
+`~stew`; NetworkManager's own dnsmasq takes the `address` line itself).
+A browser with its own DNS over HTTPS skips all of it. Cell names carry no
+box: `*.stew` is one box's, so another box's cells need entries of their own
+(`address = [ "/stew/<ip>" "/<cell>.stew/<other ip>" ]`, the longer name
+wins), and a rule for its address.
 
 ## Config
 
