@@ -304,15 +304,15 @@ struct ExecArgs {
     env: Vec<String>,
 }
 
-/// The env of a caller's command: bento's own, the global env and its
-/// env_files (the config as it is now, the files read now), the cell's (its
-/// `cell create -e`, DOCKER_HOST, BENTO_CELL), then `-e`. An env_files entry
-/// that `-e` overrides isn't read; one that can't be read is a warning, and
-/// its variable stays unset.
+/// The env bento-run starts with for a caller's command: bento's own, the
+/// global env and its env_files (the config as it is now, the files read
+/// now). In the box bento-run sets over it the cell's (its `cell create -e`,
+/// DOCKER_HOST, BENTO_CELL), then `-e` (`extra`). An env_files entry that
+/// `-e` overrides isn't read; one that can't be read is a warning, and its
+/// variable stays unset.
 fn command_env(
     own: &[(String, String)],
     config: &config::Config,
-    cell: &[(String, String)],
     extra: &[(String, String)],
     tty: bool,
 ) -> Vec<(String, String)> {
@@ -347,7 +347,7 @@ fn command_env(
     } else {
         vec![]
     };
-    guest::merge_env(&[&term, own, &config.env, &files, cell, extra])
+    guest::merge_env(&[&term, own, &config.env, &files])
 }
 
 /// The command's dir: `-w`, else /workspace or the cell's dir. A relative
@@ -381,25 +381,26 @@ async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String
     if argv.is_empty() {
         return Err(fail::usage("no command"));
     }
-    let (sb, _, config) = boxes::ensure_running(instance, name, a.no_start).await?;
-    let cell_env = match &a.cell {
-        Some(c) => cells::enter(&sb, name, c).await?,
-        None => vec![],
-    };
+    let (sb, config) = boxes::ensure_running(instance, name, a.no_start).await?;
     let own = guest::own_env(&config, name, &instance.user_home);
-    let env = command_env(&own, &config, &cell_env, &extra, a.tty);
-    exec::run(
-        &sb,
-        exec::Command {
-            argv,
-            cwd,
-            env,
-            stdin: a.stdin,
-            tty: a.tty,
-            cell: a.cell,
-        },
-    )
-    .await
+    let cmd = exec::Command {
+        argv,
+        cwd,
+        env: command_env(&own, &config, &extra, a.tty),
+        extra,
+        stdin: a.stdin,
+        tty: a.tty,
+        cell: a.cell.map(|c| (c, name.to_string())),
+    };
+    match exec::run(&sb, &cmd).await {
+        // a running box that hasn't booted (its boot was killed): boot it, as
+        // a stopped one
+        Err(e) if e.is::<exec::NotBooted>() => {
+            let (sb, ..) = boxes::ensure_booted(instance, name).await?;
+            exec::run(&sb, &cmd).await
+        }
+        code => code,
+    }
 }
 
 async fn cell_cmd(instance: &Instance, action: CellAction) -> Result<u8> {
@@ -589,55 +590,25 @@ mod tests {
             &[("A", "global"), ("B", "global")],
             &[("TOK", d.join("tok"))],
         );
-        let env = command_env(&own, &config, &[], &[("B".into(), "exec".into())], false);
+        let env = command_env(&own, &config, &[("B".into(), "exec".into())], false);
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("A"), Some("global"));
-        assert_eq!(get("B"), Some("exec"));
+        assert_eq!(get("B"), Some("global"));
         assert_eq!(get("TOK"), Some("secret"));
         assert_eq!(get("PATH"), Some("/p"));
         assert_eq!(get("TERM"), None);
-        // -e TOK wins over env_files.TOK
-        let env = command_env(
-            &own,
-            &config,
-            &[],
-            &[("TOK".into(), "caller".into())],
-            false,
-        );
-        let tok: Vec<_> = env.iter().filter(|(n, _)| n == "TOK").collect();
-        assert_eq!(tok, [&("TOK".to_string(), "caller".to_string())]);
+        // -e TOK wins over env_files.TOK: the file isn't read
+        let env = command_env(&own, &config, &[("TOK".into(), "caller".into())], false);
+        assert!(!env.iter().any(|(n, _)| n == "TOK"));
         // the file is read at each exec
         std::fs::write(d.join("tok"), "rotated\n").unwrap();
-        let env = command_env(&own, &config, &[], &[], false);
+        let env = command_env(&own, &config, &[], false);
         assert!(env.contains(&("TOK".to_string(), "rotated".to_string())));
         // an unreadable file: a warning, the variable unset
         std::fs::remove_file(d.join("tok")).unwrap();
-        let env = command_env(&own, &config, &[], &[], false);
+        let env = command_env(&own, &config, &[], false);
         assert!(!env.iter().any(|(n, _)| n == "TOK"));
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn cell_env_between_the_globals_and_exec_e() {
-        let config = config_with(&[("A", "global"), ("B", "global")], &[]);
-        let cell = [
-            ("B".to_string(), "cell".to_string()),
-            ("C".into(), "cell".into()),
-            (
-                "DOCKER_HOST".into(),
-                "unix:///var/run/cells/c/docker.sock".into(),
-            ),
-        ];
-        let extra = [("C".to_string(), "exec".to_string())];
-        let env = command_env(&[], &config, &cell, &extra, false);
-        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(get("A"), Some("global"));
-        assert_eq!(get("B"), Some("cell"));
-        assert_eq!(get("C"), Some("exec"));
-        assert_eq!(
-            get("DOCKER_HOST"),
-            Some("unix:///var/run/cells/c/docker.sock")
-        );
     }
 
     #[test]

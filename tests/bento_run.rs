@@ -88,6 +88,19 @@ fn bento_run() {
     assert_eq!(code(&[noexec.to_str().unwrap()]), 126);
     assert_eq!(code(&[]), 125);
 
+    // -e: set over the env it was started with; the command's own options stay its own
+    let mut env = Command::new(&run);
+    let out = env
+        .args(["-e", "A=set", "-e", "B=x=y", "/", "sh", "-c", "echo $A $B $1", "sh", "-e"])
+        .env("A", "inherited")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "set x=y -e\n");
+    let mut bad = Command::new(&run);
+    bad.args(["-x", "/", "true"]).stdin(Stdio::null());
+    assert_eq!(bad.output().unwrap().status.code(), Some(125));
+
     // the dir: bento-run changes to it itself; a missing one is 125
     let mut nodir = Command::new(&run);
     nodir.args(["/no/such/dir", "true"]).stdin(Stdio::null());

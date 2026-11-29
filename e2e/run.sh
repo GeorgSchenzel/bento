@@ -32,6 +32,8 @@
 #     E2E_OPENCODE_KEY (default ~/.config/bento/secrets/opencode-key), the API
 #     key file of provider E2E_OPENCODE_PROVIDER (default zai-coding-plan),
 #     and E2E_OPENCODE_MODEL (default: opencode's own choice)
+#   E2E_BENTO=<binary>  test that bento (e.g. target/debug/bento) with the
+#     package's msb runtime, instead of building the package
 #   E2E_BENTO_HOME, E2E_LOOPBACK  override the scratch instance
 set -uo pipefail
 
@@ -112,8 +114,15 @@ trap 'cleanup; exit $?' EXIT
 trap 'exit 130' INT TERM
 
 section "setup: build"
-OUT=$(nix build "$ROOT#bento" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
-B=$OUT/bin/bento
+if [ -n "${E2E_BENTO:-}" ]; then
+  RT=$(nix build "$ROOT#bento.runtime" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
+  export MSB_PATH=$RT/bin/msb MSB_LIBKRUNFW_PATH
+  MSB_LIBKRUNFW_PATH=$(echo "$RT"/lib/libkrunfw.so.*.*.*)
+  B=$E2E_BENTO
+else
+  OUT=$(nix build "$ROOT#bento" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
+  B=$OUT/bin/bento
+fi
 
 # --- the scratch instance's config ---------------------------------------
 REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes']['nixpkgs']['locked']['rev'])")
@@ -334,6 +343,10 @@ s_enter() {
   code=$?
   if [ $code = 129 ] || [ $code = 137 ]; then ok "stop ends a running exec with 128+n ($code)"; else bad "stop under an exec: exit $code"; fi
   bento start p0-a >/dev/null 2>&1
+  # a box that runs but hasn't booted (what a killed boot leaves): exec boots it
+  bx p0-a -- rm /var/run/bento >/dev/null 2>&1
+  check "cell ls of a box that hasn't booted: as of a stopped one" sh -c "! '$B' cell ls p0-a | grep -q '  up  '"
+  expect_code "exec in a running box that hasn't booted boots it first" 0 bx p0-a --no-start -- true
 }
 
 s_channels() {

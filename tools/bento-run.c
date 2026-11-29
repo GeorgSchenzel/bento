@@ -15,14 +15,24 @@
  *     the command's group;
  *   - the exit status is the command's, 128+n when signal n killed it,
  *     127 / 126 when it can't be found / run;
- *   - it changes to the command's dir itself (its first argument; msb
- *     spawns it in `/`), so a missing `-w` dir is 125, not msb's 127.
+ *   - it changes to the command's dir itself (msb spawns it in `/`), so a
+ *     missing `-w` dir is 125, not msb's 127.
  *
  * Processes the command leaves behind keep running (until `bento stop`).
+ *
+ *   bento-run [-c <cell> -b <box>] [-e K=V]... <dir> <command> [args...]
+ *
+ * With -c the command runs in that cell (`exec --cell`): bento-cell makes
+ * sure the cell is up, then this process joins the cell's cgroup and network
+ * namespace and takes the cell's env (its `cell create -e`, DOCKER_HOST,
+ * BENTO_CELL); what the command starts stays in all three. No such cell is
+ * 121 (-b is the box's name, for that message). Each -e is set last, over
+ * the env bento-run was started with and the cell's.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,16 +97,91 @@ static void watch(int rfd, pid_t pgid) {
     _exit(0);
 }
 
+#define CELL_TOOL "/nix/var/nix/gcroots/bento/tools/bin/bento-cell"
+
+static void cell_fail(const char *cell, const char *what) {
+    fprintf(stderr, "bento: cell '%s': %s: %s\n", cell, what, strerror(errno));
+    exit(125);
+}
+
+static void enter_cell(const char *cell, const char *box) {
+    char path[256];
+    int status = 0, fd;
+    pid_t up = fork();
+    if (up == 0) {
+        /* nothing of the caller's stdin or stdout is bento-cell's */
+        int null = open("/dev/null", O_RDONLY);
+        dup2(null, 0);
+        dup2(2, 1);
+        execl(CELL_TOOL, "bento-cell", "enter", cell, (char *)NULL);
+        _exit(125);
+    }
+    if (up < 0 || waitpid(up, &status, 0) < 0)
+        cell_fail(cell, "bento-cell");
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 3) {
+        fprintf(stderr, "bento: no cell '%s' in box '%s'\n", cell, box);
+        exit(121);
+    }
+    if (status != 0) {
+        fprintf(stderr, "bento: cell '%s' in box '%s' didn't come up\n", cell, box);
+        exit(125);
+    }
+
+    snprintf(path, sizeof path, "/sys/fs/cgroup/cell-%s/user/cgroup.procs", cell);
+    if ((fd = open(path, O_WRONLY)) < 0 || write(fd, "0", 1) != 1)
+        cell_fail(cell, "its cgroup");
+    close(fd);
+
+    snprintf(path, sizeof path, "/var/run/netns/%s", cell);
+    if ((fd = open(path, O_RDONLY)) < 0 || setns(fd, CLONE_NEWNET) < 0)
+        cell_fail(cell, "its network namespace");
+    close(fd);
+
+    /* its env: K=V\0... (the buffer stays: putenv keeps pointers into it) */
+    snprintf(path, sizeof path, "/bento/data/cells/%s/env", cell);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        cell_fail(cell, "its env");
+    char *buf = NULL;
+    size_t cap = 0;
+    ssize_t n = getdelim(&buf, &cap, EOF, f);
+    fclose(f);
+    for (char *p = buf; n > 0 && p < buf + n; p += strlen(p) + 1)
+        if (strchr(p, '='))
+            putenv(p);
+    snprintf(path, sizeof path, "unix:///var/run/cells/%s/docker.sock", cell);
+    setenv("DOCKER_HOST", path, 1);
+    setenv("BENTO_CELL", cell, 1);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: bento-run <dir> <command> [args...]\n");
+    const char *cell = NULL, *box = "";
+    char *sets[argc];
+    int opt, nsets = 0;
+    /* "+": the command's own options are not ours */
+    while ((opt = getopt(argc, argv, "+c:b:e:")) != -1) {
+        if (opt == 'c')
+            cell = optarg;
+        else if (opt == 'b')
+            box = optarg;
+        else if (opt == 'e')
+            sets[nsets++] = optarg;
+        else
+            argc = 0;
+    }
+    if (argc - optind < 2) {
+        fprintf(stderr, "usage: bento-run [-c <cell> -b <box>] [-e K=V]... <dir> <command> [args...]\n");
         return 125;
     }
-    if (chdir(argv[1]) < 0) {
-        fprintf(stderr, "bento: %s: no such dir (%s)\n", argv[1], strerror(errno));
+    if (cell)
+        enter_cell(cell, box);
+    for (int i = 0; i < nsets; i++)
+        putenv(sets[i]);
+    argv += optind;
+    if (chdir(argv[0]) < 0) {
+        fprintf(stderr, "bento: %s: no such dir (%s)\n", argv[0], strerror(errno));
         return 125;
     }
-    argv++;
     int tty = isatty(0) && tcgetpgrp(0) == getpgrp();
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0) {

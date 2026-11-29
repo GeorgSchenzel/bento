@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # bento-cell: a box's cells (CELLS.md). Run as root in the box's own
-# namespaces, by the boot script (`boot`) and by bento's `cell` commands and
-# `exec --cell` (the rest).
+# namespaces, by the boot script (`boot`), by bento-run for `exec --cell`
+# (`enter`) and by bento's `cell` commands (the rest).
 #
 #   bento-cell boot                   at every boot: NAT, the resolver, the proxy, every cell with a record,
 #                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
 #   bento-cell up <cell>              (re)make its namespace, veth, cgroups and docker socket
-#   bento-cell env <cell>             make sure it's up (its cgroup too), print its env (K=V\0…)
+#   bento-cell enter <cell>           make sure it's up, before each `exec --cell` (bento-run)
 #   bento-cell stop <cell>            SIGHUP, SIGKILL after 5 s, its dockerd last
 #   bento-cell rm <cell> [--force]    stop it, remove all of it; 5 while processes or containers run in it
 #   bento-cell ls                     one name per line
@@ -25,7 +25,7 @@
 # /var/run is a tmpfs made at each boot (guest.rs), so namespaces, sockets and
 # pids never outlive one. Its processes are in cgroups under
 # /sys/fs/cgroup/cell-<cell>: its own in `user` (what `exec --cell` starts,
-# which bento puts there), its docker's in `docker` (the waiter, then dockerd
+# which bento-run puts there), its docker's in `docker` (the waiter, then dockerd
 # and its containerd) and each of its containers' (its dockerd's
 # --cgroup-parent).
 set -euo pipefail
@@ -301,14 +301,13 @@ case $cmd in
     lock
     up "$1"
     ;;
-  env)
+  enter)
     need "${1:-}"
     if ! { [ -e "$NETNS/$1" ] && alive "$RUN/$1/waiter.pid"; }; then
       lock
       need "$1"
       up "$1"
     fi
-    cat "$CELLS/$1/env"
     ;;
   stop)
     need "${1:-}"
@@ -345,6 +344,6 @@ case $cmd in
       while read -r port; do echo "$port http://$port.$1.stew:$PROXY_PORT/"; done
     ;;
   *)
-    die "usage: bento-cell boot|create|up|env|stop|rm|ls|ports …"
+    die "usage: bento-cell boot|create|up|enter|stop|rm|ls|ports …"
     ;;
 esac

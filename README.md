@@ -83,10 +83,11 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 - **Cells** (`tools/bento-cell.sh`, in the box): a record and docker data
   under `/bento/data/cells/<cell>/`, the dir `/workspace/<cell>`, a network
   namespace `/var/run/netns/<cell>` with a veth pair (a /30 from 10.200/16)
-  and NAT out through the box's interface. `exec --cell` enters it with
-  `nsenter --net` (default dir `/workspace/<cell>`, env plus the cell's
-  `cell create -e`, `DOCKER_HOST` and `BENTO_CELL`), in the cell's cgroup
-  `/sys/fs/cgroup/cell-<cell>/user`; what it starts stays in both. That
+  and NAT out through the box's interface. For `exec --cell`, `bento-run`
+  enters it (default dir `/workspace/<cell>`, env plus the cell's
+  `cell create -e`, `DOCKER_HOST` and `BENTO_CELL`) and the cell's cgroup
+  `/sys/fs/cgroup/cell-<cell>/user`, in the same exec; what it starts stays
+  in both. That
   cgroup is what `cell stop` hangs up and `cell rm` finds running; the
   cell's dockerd and its containers have their own cgroups beside it.
   Each cell has its own dockerd, started on the first connection to its

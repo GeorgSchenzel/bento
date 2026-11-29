@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 
 use crate::fail;
-use crate::guest::{self, BASH, NSENTER, RUN};
+use crate::guest::{BASH, RUN};
 
 pub struct Output {
     pub code: i32,
@@ -131,35 +131,39 @@ pub struct Command {
     pub argv: Vec<String>,
     pub cwd: String,
     pub env: Vec<(String, String)>,
+    /// `-e`: set last, over `env` and a cell's own.
+    pub extra: Vec<(String, String)>,
     pub stdin: bool,
     pub tty: bool,
-    /// A cell: the command runs in its network namespace.
-    pub cell: Option<String>,
+    /// A cell and its box's name: the command runs in the cell.
+    pub cell: Option<(String, String)>,
 }
 
-/// Moves itself into the cgroup `$1`, then execs the rest.
-const INTO_CGROUP: &str = r#"echo $$ >"$1/cgroup.procs" || exit 125; shift; exec "$@""#;
+/// The box hasn't booted: msb found no bento-run in it (guest::BOOTED).
+#[derive(Debug)]
+pub struct NotBooted;
 
-/// The program and arguments that run a caller's command through bento-run;
-/// with a cell, in the cell's cgroup and network namespace (bash and
-/// `nsenter --net` exec bento-run in place: same process, same exit codes).
-pub fn program(cmd: &Command) -> (&'static str, Vec<String>) {
-    let mut argv = match &cmd.cell {
-        Some(cell) => vec![
-            "-c".to_string(),
-            INTO_CGROUP.to_string(),
-            "bash".to_string(),
-            guest::cell_cgroup(cell),
-            NSENTER.to_string(),
-            format!("--net={}", guest::cell_netns(cell)),
-            "--".to_string(),
-            RUN.to_string(),
-        ],
-        None => vec![],
-    };
+impl std::fmt::Display for NotBooted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the box hasn't booted")
+    }
+}
+
+impl std::error::Error for NotBooted {}
+
+/// bento-run's arguments for a caller's command: the cell it enters first
+/// (its cgroup, network namespace and env), each `-e`, the dir, the command.
+pub fn run_args(cmd: &Command) -> Vec<String> {
+    let mut argv = vec![];
+    if let Some((cell, box_name)) = &cmd.cell {
+        argv.extend(["-c", cell, "-b", box_name].map(String::from));
+    }
+    for (k, v) in &cmd.extra {
+        argv.extend(["-e".to_string(), format!("{k}={v}")]);
+    }
     argv.push(cmd.cwd.clone());
     argv.extend(cmd.argv.iter().cloned());
-    (if cmd.cell.is_some() { BASH } else { RUN }, argv)
+    argv
 }
 
 /// The exit code `bento exec` returns for the command's code as msb
@@ -182,14 +186,15 @@ pub fn failed_code(kind: ExecFailureKind) -> u8 {
 }
 
 /// Run a caller's command through bento-run; returns its exit code.
-pub async fn run(sb: &Sandbox, cmd: Command) -> Result<u8> {
+/// `NotBooted` when the box has no bento-run: nothing ran.
+pub async fn run(sb: &Sandbox, cmd: &Command) -> Result<u8> {
     // bento-run changes to the dir itself: msb would fail the spawn with
     // ENOENT (127) for a missing one, and the contract says 125
-    let (prog, mut argv) = program(&cmd);
+    let mut argv = run_args(cmd);
     let env = cmd.env.clone();
     let (stdin, tty) = (cmd.stdin, cmd.tty);
     let mut handle = sb
-        .exec_stream_with(prog, move |o| {
+        .exec_stream_with(RUN, move |o| {
             let o = o
                 .args(std::mem::take(&mut argv))
                 .envs(env)
@@ -203,6 +208,9 @@ pub async fn run(sb: &Sandbox, cmd: Command) -> Result<u8> {
         })
         .await
         .map_err(|e| match e {
+            MicrosandboxError::ExecFailed(f) if f.kind == ExecFailureKind::NotFound => {
+                NotBooted.into()
+            }
             MicrosandboxError::ExecFailed(f) => fail::fail(failed_code(f.kind), f.message.clone()),
             e => anyhow::Error::from(e).context("running the command"),
         })?;
@@ -270,6 +278,9 @@ pub async fn run(sb: &Sandbox, cmd: Command) -> Result<u8> {
                     }
                 }
                 Some(ExecEvent::Exited { code }) => break exit_code(code),
+                Some(ExecEvent::Failed(f)) if f.kind == ExecFailureKind::NotFound => {
+                    return Err(NotBooted.into());
+                }
                 Some(ExecEvent::Failed(f)) => {
                     drop(_raw);
                     eprintln!("bento: {}", f.message);
@@ -351,52 +362,23 @@ mod tests {
     }
 
     #[test]
-    fn cell_commands_enter_the_cells_namespace() {
+    fn bento_runs_arguments() {
         let mut cmd = Command {
             argv: vec!["ls".into(), "-l".into()],
             cwd: "/workspace/c1".into(),
             env: vec![],
+            extra: vec![],
             stdin: false,
             tty: false,
             cell: None,
         };
+        assert_eq!(run_args(&cmd), ["/workspace/c1", "ls", "-l"]);
+        cmd.cell = Some(("c1".into(), "b".into()));
+        cmd.extra = vec![("A".into(), "x y".into())];
         assert_eq!(
-            program(&cmd),
-            (RUN, vec!["/workspace/c1".into(), "ls".into(), "-l".into()])
+            run_args(&cmd),
+            ["-c", "c1", "-b", "b", "-e", "A=x y", "/workspace/c1", "ls", "-l"]
         );
-        cmd.cell = Some("c1".into());
-        let (prog, argv) = program(&cmd);
-        assert_eq!(prog, BASH);
-        assert_eq!(
-            argv[3..],
-            [
-                "/sys/fs/cgroup/cell-c1/user",
-                NSENTER,
-                "--net=/var/run/netns/c1",
-                "--",
-                RUN,
-                "/workspace/c1",
-                "ls",
-                "-l"
-            ]
-        );
-        // into the cgroup, then the rest in place, its exit code as it is
-        let d = std::env::temp_dir().join(format!("bento-cg-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let run = |dir: &std::path::Path| {
-            std::process::Command::new("bash")
-                .args(&argv[..3])
-                .arg(dir)
-                .args(["sh", "-c", "echo $$; exit 3"])
-                .output()
-                .unwrap()
-        };
-        let out = run(&d);
-        assert_eq!(out.status.code(), Some(3));
-        let pid = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(std::fs::read_to_string(d.join("cgroup.procs")).unwrap(), pid);
-        assert_eq!(run(&d.join("missing")).status.code(), Some(125));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

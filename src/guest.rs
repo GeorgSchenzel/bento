@@ -11,15 +11,17 @@ use crate::util::sh_quote;
 pub const TOOLS: &str = "/nix/var/nix/gcroots/bento/tools";
 /// The config's tools, one GC root each.
 pub const EXTRA: &str = "/nix/var/nix/gcroots/bento/extra";
+/// The tools' bin dir by the name a booted box has for it: a link on the
+/// /var/run tmpfs, made as the last step of a boot. What bento runs by this
+/// name msb doesn't find in a box that hasn't booted (exec::NotBooted).
+pub const BOOTED: &str = "/var/run/bento";
 /// The command wrapper every `exec` runs through (tools/bento-run.c).
-pub const RUN: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-run";
+pub const RUN: &str = "/var/run/bento/bento-run";
 pub const BASH: &str = "/nix/var/nix/gcroots/bento/tools/bin/bash";
 /// The port of the box's HTTP proxy to its cells (bento-cell's PROXY_PORT),
 /// published on the box's loopback address: each box has its own address,
 /// so every box can use the same port.
 pub const PROXY_PORT: u16 = 7080;
-/// How `exec --cell` enters a cell's network namespace (util-linux).
-pub const NSENTER: &str = "/nix/var/nix/gcroots/bento/tools/bin/nsenter";
 /// Cells in the box (tools/bento-cell.sh).
 pub const CELL_TOOL: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-cell";
 
@@ -43,23 +45,6 @@ pub const WORKSPACE: &str = "/workspace";
 /// A cell's dir.
 pub fn cell_dir(cell: &str) -> String {
     format!("{WORKSPACE}/{cell}")
-}
-
-/// A cell's network namespace (in a box /var/run is its own tmpfs, not /run).
-pub fn cell_netns(cell: &str) -> String {
-    format!("/var/run/netns/{cell}")
-}
-
-/// The cgroup of a cell's own processes: `exec --cell` puts its command
-/// there, and what that starts stays (bento-cell makes it; its containers
-/// have their own cgroups beside it, under `/cell-<cell>`).
-pub fn cell_cgroup(cell: &str) -> String {
-    format!("/sys/fs/cgroup/cell-{cell}/user")
-}
-
-/// A cell's DOCKER_HOST (its waiter listens there, then its dockerd).
-pub fn cell_docker_host(cell: &str) -> String {
-    format!("unix:///var/run/cells/{cell}/docker.sock")
 }
 
 pub fn git_mount(i: usize) -> String {

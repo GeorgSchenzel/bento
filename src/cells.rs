@@ -48,7 +48,7 @@ pub async fn create(
     env: &[(String, String)],
 ) -> Result<()> {
     names::check_cell(cell)?;
-    let (sb, st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
+    let (sb, st, _config, _lock) = boxes::ensure_booted(instance, box_name).await?;
     let kv: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args = vec!["create", cell];
     args.extend(kv.iter().map(String::as_str));
@@ -71,7 +71,7 @@ fn note(instance: &Instance, mut st: BoxState, cell: &str, present: bool) -> Res
 /// stopped.
 pub async fn rm(instance: &Instance, box_name: &str, cell: &str, force: bool) -> Result<()> {
     names::check_cell(cell)?;
-    let (sb, st, _config, _lock) = boxes::ensure_running_locked(instance, box_name, false).await?;
+    let (sb, st, _config, _lock) = boxes::ensure_booted(instance, box_name).await?;
     let mut args = vec!["rm", cell];
     if force {
         args.push("--force");
@@ -172,44 +172,9 @@ fn parse_ports(out: &[u8]) -> Vec<PortView> {
         .collect()
 }
 
-/// What `exec --cell` adds to a command's env, with the cell made sure to be
-/// up: its `create -e`, then its DOCKER_HOST and BENTO_CELL.
-pub async fn enter(sb: &Sandbox, box_name: &str, cell: &str) -> Result<Vec<(String, String)>> {
-    let out = tool(sb, box_name, &["env", cell]).await?;
-    let mut env = parse_env(&out.stdout);
-    env.push(("DOCKER_HOST".into(), guest::cell_docker_host(cell)));
-    env.push(("BENTO_CELL".into(), cell.into()));
-    Ok(env)
-}
-
-/// A cell's recorded env: `K=V\0…`.
-fn parse_env(out: &[u8]) -> Vec<(String, String)> {
-    out.split(|b| *b == 0)
-        .filter_map(|kv| {
-            let kv = String::from_utf8_lossy(kv);
-            let (k, v) = kv.split_once('=')?;
-            names::is_env_name(k).then(|| (k.to_string(), v.to_string()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recorded_env() {
-        assert_eq!(
-            parse_env(b"A=1\0B=x=y\0C=\0"),
-            [
-                ("A".to_string(), "1".to_string()),
-                ("B".into(), "x=y".into()),
-                ("C".into(), "".into())
-            ]
-        );
-        assert!(parse_env(b"").is_empty());
-        assert!(parse_env(b"noequals\0=v\0").is_empty());
-    }
 
     #[test]
     fn listening_ports() {

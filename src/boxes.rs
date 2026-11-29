@@ -211,34 +211,22 @@ async fn running_handle(st: &BoxState) -> Result<Option<Sandbox>> {
     Ok(is_running(status).then_some(h))
 }
 
-/// A running box for exec and enter: boots a stopped one through the
-/// full start path unless `no_start` (then 122).
+/// A running box for exec and enter: a stopped one boots through the full
+/// start path unless `no_start` (then 122). A running one is taken as it is:
+/// the command's own exec tells when it hasn't booted (exec::NotBooted), and
+/// `ensure_booted` is for then.
 pub async fn ensure_running(
     instance: &Instance,
     name: &str,
     no_start: bool,
-) -> Result<(Sandbox, BoxState, Config)> {
-    let (sb, st, config, _lock) = ensure_running_locked(instance, name, no_start).await?;
-    Ok((sb, st, config))
-}
-
-/// `ensure_running`, keeping the box's lock: for the cell commands, which
-/// change the box's cells while it must stay up.
-pub async fn ensure_running_locked(
-    instance: &Instance,
-    name: &str,
-    no_start: bool,
-) -> Result<(Sandbox, BoxState, Config, Lock)> {
+) -> Result<(Sandbox, Config)> {
     names::check_box(name)?;
     load_box(instance, name)?;
     let config = load_config(instance)?;
-    let lock = Lock::box_lock(instance, name)?;
+    let _lock = Lock::box_lock(instance, name)?;
     let mut st = load_box(instance, name)?;
     if let Some(sb) = running_handle(&st).await? {
-        if !initialized(&sb).await {
-            init(instance, &config, &mut st, &sb).await?;
-        }
-        return Ok((sb, st, config, lock));
+        return Ok((sb, config));
     }
     if no_start {
         return Err(fail(
@@ -247,6 +235,29 @@ pub async fn ensure_running_locked(
         ));
     }
     let sb = boot(instance, &config, &mut st).await?;
+    Ok((sb, config))
+}
+
+/// A running box that has booted, with its lock: for the cell commands,
+/// which change the box's cells while it must stay up.
+pub async fn ensure_booted(
+    instance: &Instance,
+    name: &str,
+) -> Result<(Sandbox, BoxState, Config, Lock)> {
+    names::check_box(name)?;
+    load_box(instance, name)?;
+    let config = load_config(instance)?;
+    let lock = Lock::box_lock(instance, name)?;
+    let mut st = load_box(instance, name)?;
+    let sb = match running_handle(&st).await? {
+        Some(sb) => {
+            if !initialized(&sb).await {
+                init(instance, &config, &mut st, &sb).await?;
+            }
+            sb
+        }
+        None => boot(instance, &config, &mut st).await?,
+    };
     Ok((sb, st, config, lock))
 }
 
@@ -449,13 +460,12 @@ fn git_identity() -> Option<(String, String)> {
     Some((get("user.name")?, get("user.email")?))
 }
 
-/// The boot script's marker: this boot's id, written last.
-const BOOTED: &str = "/run/bento-sys/booted";
-
+/// Whether the box has booted: msb finds what `init` links last
+/// (guest::BOOTED).
 async fn initialized(sb: &Sandbox) -> bool {
-    let check =
-        format!("[ \"$(cat {BOOTED} 2>/dev/null)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" ]");
-    matches!(exec::script(sb, &check, &[], &[]).await, Ok(o) if o.code == 0)
+    sb.exec(format!("{}/true", guest::BOOTED), [""; 0])
+        .await
+        .is_ok()
 }
 
 /// The box's own nix (guest::BOOTSTRAP), with the tools flake's files
@@ -505,14 +515,10 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
         }
         copy_in(sb, &e.host, &e.guest, &env).await?;
     }
-    exec::script(
-        sb,
-        &format!("cat /proc/sys/kernel/random/boot_id > {BOOTED}"),
-        &[],
-        &env,
-    )
-    .await?
-    .check("booting the box")?;
+    let mark = format!("ln -sfn {}/bin {}", guest::TOOLS, guest::BOOTED);
+    exec::script(sb, &mark, &[], &env)
+        .await?
+        .check("booting the box")?;
     st.host_dns = util::host_dns();
     state::save(instance, st)?;
     Ok(())
@@ -661,7 +667,7 @@ async fn remove_sandbox(st: &BoxState) -> Result<()> {
 /// `gc`: collects the garbage of the box's nix store, nix's output streamed
 /// (its last line says what it freed). Boots a stopped box, as exec does.
 pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
-    let (sb, _, _) = ensure_running(instance, name, false).await?;
+    let (sb, ..) = ensure_booted(instance, name).await?;
     util::run_streamed(&sb, "collecting the store's garbage", guest::GC.to_string())
         .await
         .map_err(|e| fail(fail::OTHER, format!("{e:#}")))
