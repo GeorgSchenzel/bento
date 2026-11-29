@@ -18,14 +18,6 @@ use crate::util;
 pub const RECORD: &str = "box.json";
 pub const DISK: &str = "disk.img";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    /// `create` hasn't finished (or was killed: then `unknown`).
-    Creating,
-    Ready,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoxState {
     pub name: String,
@@ -38,7 +30,6 @@ pub struct BoxState {
     /// running. What `cell ls` lists while it is stopped.
     #[serde(default)]
     pub cells: Vec<String>,
-    pub phase: Phase,
     /// The host's DNS servers as msb handed them to the box at its last boot
     /// (util::host_dns).
     #[serde(default)]
@@ -55,7 +46,8 @@ pub fn record_path(instance: &Instance, name: &str) -> PathBuf {
     instance.box_dir(name).join(RECORD)
 }
 
-/// The record of a box; None when there is no such box.
+/// The record of a box; None when there is no such box. The record is the
+/// box: `create` writes it first, `rm` removes it last.
 pub fn load(instance: &Instance, name: &str) -> Result<Option<BoxState>> {
     let path = record_path(instance, name);
     let text = match std::fs::read_to_string(&path) {
@@ -145,11 +137,6 @@ impl Lock {
         }
     }
 
-    /// Whether someone holds a box's lock right now.
-    pub fn box_busy(instance: &Instance, name: &str) -> Result<bool> {
-        Ok(Self::try_box_lock(instance, name)?.is_none())
-    }
-
     /// The instance lock: name and address allocation.
     pub fn instance(instance: &Instance) -> Result<Lock> {
         Self::take(instance, "instance")
@@ -159,6 +146,14 @@ impl Lock {
         let file = lock_file(instance, name)?;
         file.lock().with_context(|| format!("locking {name}"))?;
         Ok(Lock { _file: file })
+    }
+}
+
+pub fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -207,7 +202,6 @@ pub mod tests {
             msb_name: format!("t-{name}"),
             ip,
             cells: vec!["c".into()],
-            phase: Phase::Ready,
             host_dns: None,
         }
     }
@@ -229,16 +223,19 @@ pub mod tests {
     }
 
     #[test]
-    fn a_record_from_before_the_cells_field_loads() {
+    fn an_older_record_loads() {
+        // without cells, with the fields that went (`create -e`, the phase,
+        // the env frozen at boot): a killed create is a stopped box now
         let s = Scratch::new("old-record");
         let i = &s.0;
         std::fs::create_dir_all(i.box_dir("a")).unwrap();
         std::fs::write(
             record_path(i, "a"),
-            r#"{"name":"a","msb_name":"t-a","ip":"127.77.0.1","env":[],"phase":"ready","boot":null}"#,
+            r#"{"name":"a","msb_name":"t-a","ip":"127.77.0.1","env":[["A","b"]],"phase":"creating","boot":{"env":[],"env_files":[],"host_dns":"1.1.1.1"}}"#,
         )
         .unwrap();
-        assert_eq!(load(i, "a").unwrap().unwrap().cells, Vec::<String>::new());
+        let st = load(i, "a").unwrap().unwrap();
+        assert_eq!((st.cells, st.host_dns), (Vec::<String>::new(), None));
     }
 
     #[test]
@@ -253,7 +250,7 @@ pub mod tests {
     /// closes them (they are close-on-exec).
     fn soon_free(i: &Instance, name: &str) -> bool {
         (0..200).any(|_| {
-            let free = !Lock::box_busy(i, name).unwrap();
+            let free = Lock::try_box_lock(i, name).unwrap().is_some();
             if !free {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -266,7 +263,7 @@ pub mod tests {
         let s = Scratch::new("lock");
         assert!(soon_free(&s.0, "a"));
         let held = Lock::box_lock(&s.0, "a").unwrap();
-        assert!(Lock::box_busy(&s.0, "a").unwrap());
+        assert!(Lock::try_box_lock(&s.0, "a").unwrap().is_none());
         assert!(soon_free(&s.0, "b"));
         drop(held);
         assert!(soon_free(&s.0, "a"));

@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use microsandbox::sandbox::{Sandbox, SandboxStatus};
 use microsandbox::{MicrosandboxError, NetworkPolicy, NetworkProfile};
 use microsandbox_image::ext4::{format_ext4, Ext4FormatOptions};
@@ -17,7 +17,7 @@ use crate::fail::{self, fail};
 use crate::guest::{self, BootInput};
 use crate::instance::Instance;
 use crate::names;
-use crate::state::{self, BoxState, Lock, Phase};
+use crate::state::{self, BoxState, Lock};
 use crate::util;
 
 /// Bump when what a box's msb spec means changes: recreates every box at
@@ -37,21 +37,10 @@ pub const IMAGE: &str =
 const CPUS: u8 = 4;
 const MEMORY_MIB: u32 = 8192;
 
-/// The global config for a command that may boot: any error is 125.
-pub fn config_strict(instance: &Instance) -> Result<Config> {
+/// The global config, for the commands that may boot (no other reads it):
+/// any error is 125.
+fn load_config(instance: &Instance) -> Result<Config> {
     config::load(instance).map_err(|e| fail(fail::OTHER, format!("{e:#}")))
-}
-
-/// The global config for a command that only looks or cleans up: an error is
-/// a warning (cleanup keeps working across a version skew).
-pub fn config_lenient(instance: &Instance) -> Option<Config> {
-    match config::load(instance) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            eprintln!("bento: warning: {e:#}");
-            None
-        }
-    }
 }
 
 fn load_box(instance: &Instance, name: &str) -> Result<BoxState> {
@@ -83,19 +72,12 @@ pub(crate) fn is_running(status: SandboxStatus) -> bool {
     )
 }
 
-/// `ls`'s state of a box.
-pub async fn state_of(instance: &Instance, st: &BoxState) -> Result<&'static str> {
-    if st.phase == Phase::Creating {
-        return Ok(if Lock::box_busy(instance, &st.name)? {
-            "creating"
-        } else {
-            "unknown"
-        });
-    }
+/// `ls`'s state of a box: a box whose sandbox doesn't exist (yet) is
+/// stopped too, and its next boot makes it.
+pub async fn state_of(st: &BoxState) -> Result<&'static str> {
     Ok(match handle(&st.msb_name).await? {
-        None => "unknown",
         Some(h) if is_running(h.status().await?) => "running",
-        Some(_) => "stopped",
+        _ => "stopped",
     })
 }
 
@@ -116,8 +98,8 @@ pub fn dns_stale(st: &BoxState) -> bool {
     }
 }
 
-pub async fn record(instance: &Instance, st: &BoxState) -> Result<Record> {
-    let state = state_of(instance, st).await?;
+pub async fn record(st: &BoxState) -> Result<Record> {
+    let state = state_of(st).await?;
     Ok(Record {
         name: st.name.clone(),
         state,
@@ -127,50 +109,38 @@ pub async fn record(instance: &Instance, st: &BoxState) -> Result<Record> {
 
 // ------------------------------------------------------------------ create
 
+/// `create`: the record is the box. It is written first, then the box
+/// boots; a create that fails or is killed leaves a stopped box, which
+/// `start` boots (a boot makes what is missing: the disk, the sandbox).
 pub async fn create(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     check_host()?;
-    let config = config_strict(instance)?;
-    let msb_name = names::msb_box(&config.instance.prefix, name);
-    let (mut st, lock) = {
+    let config = load_config(instance)?;
+    let (mut st, _lock) = {
         let _ilock = Lock::instance(instance)?;
-        if state::load(instance, name)?.is_some() || instance.box_dir(name).exists() {
+        if state::load(instance, name)?.is_some() {
             return Err(fail(fail::EXISTS, format!("box '{name}' exists")));
-        }
-        if handle(&msb_name).await?.is_some() {
-            return Err(fail(
-                fail::EXISTS,
-                format!("a sandbox '{msb_name}' exists without a box record; `bento rm --force {name}` removes it"),
-            ));
         }
         let ip = state::pick_ip(&config.instance.loopback, &state::used_ips(instance)?)
             .ok_or_else(|| fail(fail::OTHER, "no free address left in instance.loopback"))?;
         let st = BoxState {
             name: name.to_string(),
-            msb_name,
+            msb_name: names::msb_box(&config.instance.prefix, name),
             ip,
             cells: vec![],
-            phase: Phase::Creating,
             host_dns: None,
         };
         let lock = Lock::box_lock(instance, name)?;
         state::save(instance, &st)?;
         (st, lock)
     };
-    let res = boot(instance, &config, &mut st).await;
-    if let Err(e) = res {
-        // a failed create removes what it made
-        if let Ok(Some(h)) = handle(&st.msb_name).await {
-            let _ = h.stop().await;
-            let _ = Sandbox::remove(&st.msb_name).await;
-        }
-        let _ = state::remove_dir(&instance.box_dir(name));
-        drop(lock);
-        return Err(fail(fail::OTHER, format!("creating box '{name}': {e:#}")));
-    }
-    st.phase = Phase::Ready;
-    state::save(instance, &st)?;
-    drop(lock);
+    // a detached sandbox: dropping it leaves it running
+    let _ = boot(instance, &config, &mut st).await.map_err(|e| {
+        fail(
+            fail::OTHER,
+            format!("creating box '{name}': {e:#}; it is there, stopped: `bento start {name}` boots it, `bento rm {name}` removes it"),
+        )
+    })?;
     Ok(())
 }
 
@@ -197,10 +167,9 @@ fn check_host() -> Result<()> {
 pub async fn start(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     load_box(instance, name)?;
-    let config = config_strict(instance)?;
+    let config = load_config(instance)?;
     let _lock = Lock::box_lock(instance, name)?;
     let mut st = load_box(instance, name)?;
-    check_ready(&st)?;
     match running_handle(&st).await? {
         Some(sb) => {
             if !initialized(&sb).await {
@@ -220,27 +189,13 @@ pub async fn start(instance: &Instance, name: &str) -> Result<()> {
 pub async fn restart(instance: &Instance, name: &str) -> Result<()> {
     names::check_box(name)?;
     load_box(instance, name)?;
-    let config = config_strict(instance)?;
+    let config = load_config(instance)?;
     let _lock = Lock::box_lock(instance, name)?;
     let mut st = load_box(instance, name)?;
-    check_ready(&st)?;
     if let Some(sb) = running_handle(&st).await? {
         halt(&st, Some(&sb)).await?;
     }
     let _ = boot(instance, &config, &mut st).await?;
-    Ok(())
-}
-
-fn check_ready(st: &BoxState) -> Result<()> {
-    if st.phase == Phase::Creating {
-        return Err(fail(
-            fail::OTHER,
-            format!(
-                "box '{}' is unknown (its create was killed); `bento rm --force {}` removes it",
-                st.name, st.name
-            ),
-        ));
-    }
     Ok(())
 }
 
@@ -276,10 +231,9 @@ pub async fn ensure_running_locked(
 ) -> Result<(Sandbox, BoxState, Config, Lock)> {
     names::check_box(name)?;
     load_box(instance, name)?;
-    let config = config_strict(instance)?;
+    let config = load_config(instance)?;
     let lock = Lock::box_lock(instance, name)?;
     let mut st = load_box(instance, name)?;
-    check_ready(&st)?;
     if let Some(sb) = running_handle(&st).await? {
         if !initialized(&sb).await {
             init(instance, &config, &mut st, &sb).await?;
@@ -667,36 +621,28 @@ pub async fn stop(instance: &Instance, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `rm`: the box's sandbox, its disk, then its record, so an interrupted
+/// `rm` is run again. With `force`, a missing box is fine and a step that
+/// fails is a warning (the next step is taken).
 pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
     names::check_box(name)?;
     let _lock = Lock::box_lock(instance, name)?;
-    let st = state::load(instance, name);
-    let st = match (st, force) {
-        (Ok(Some(st)), _) => Some(st),
-        (Ok(None), false) if !instance.box_dir(name).exists() => return Err(fail::no_box(name)),
-        // a dir without its record is a broken state: removes nothing (contract)
-        (Ok(None), false) => {
+    let dir = instance.box_dir(name);
+    let st = match state::load(instance, name) {
+        Ok(Some(st)) => st,
+        Ok(None) if force => return Ok(()),
+        Ok(None) => return Err(fail::no_box(name)),
+        // bento writes it whole: a record it can't read is another version's
+        Err(e) if force => {
+            eprintln!("bento: warning: {e:#}; its sandbox, if any, stays");
+            return state::remove_dir(&dir);
+        }
+        Err(e) => {
             return Err(fail(
                 fail::OTHER,
-                format!("box '{name}' has no record; `bento rm --force {name}` removes it anyway"),
+                format!("{e:#}; `bento rm --force {name}` removes its dir anyway"),
             ))
         }
-        (Ok(None), true) => None,
-        (Err(e), false) => {
-            return Err(fail(
-                fail::OTHER,
-                format!("{e:#}; `bento rm --force {name}` removes it anyway"),
-            ))
-        }
-        (Err(e), true) => {
-            eprintln!("bento: warning: {e:#}");
-            None
-        }
-    };
-    // the sandbox: by the record's name, else (--force) the config's prefix
-    let msb_name = match &st {
-        Some(st) => Some(st.msb_name.clone()),
-        None => config_lenient(instance).map(|c| names::msb_box(&c.instance.prefix, name)),
     };
     let step = |res: Result<()>| -> Result<()> {
         match res {
@@ -706,46 +652,27 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
             }
             Err(e) => Err(fail(
                 fail::OTHER,
-                format!("{e:#}; nothing removed (`bento rm --force {name}` removes it anyway)"),
+                format!("{e:#} (run it again, or `bento rm --force {name}` to go on past it)"),
             )),
             ok => ok,
         }
     };
-    if let Some(msb_name) = &msb_name {
-        let h = match handle(msb_name).await {
-            Ok(h) => h,
-            Err(e) => {
-                step(Err(e))?;
-                None
-            }
-        };
-        if let Some(h) = h {
-            if h.status().await.is_ok_and(is_running) {
-                let stopping = async {
-                    let sb = Some(h.clone());
-                    let fake = st.clone().unwrap_or_else(|| BoxState {
-                        name: name.into(),
-                        msb_name: msb_name.clone(),
-                        ip: Ipv4Addr::UNSPECIFIED,
-                        cells: vec![],
-                        phase: Phase::Ready,
-                        host_dns: None,
-                    });
-                    halt(&fake, sb.as_ref()).await
-                };
-                step(stopping.await)?;
-            }
-            step(
-                Sandbox::remove(msb_name)
-                    .await
-                    .context("removing the sandbox"),
-            )?;
-        }
-    } else if !force {
-        bail!("no config to find the sandbox by");
+    step(remove_sandbox(&st).await)?;
+    step(state::remove_file(&st.disk(instance)))?;
+    state::remove_dir(&dir)
+}
+
+/// A box's sandbox, stopped first as at `stop`.
+async fn remove_sandbox(st: &BoxState) -> Result<()> {
+    let Some(h) = handle(&st.msb_name).await? else {
+        return Ok(());
+    };
+    if h.status().await.is_ok_and(is_running) {
+        halt(st, Some(&h)).await?;
     }
-    step(state::remove_dir(&instance.box_dir(name)))?;
-    Ok(())
+    Sandbox::remove(&st.msb_name)
+        .await
+        .context("removing the sandbox")
 }
 
 // --------------------------------------------------------------------- gc
@@ -764,21 +691,11 @@ pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
 pub async fn ls(instance: &Instance) -> Result<Vec<Record>> {
     let mut out = vec![];
     for name in state::names(instance)? {
+        // a dir without its record is no box (what an interrupted rm leaves)
         match state::load(instance, &name) {
-            Ok(Some(st)) => out.push(record(instance, &st).await?),
-            Ok(None) => out.push(Record {
-                name,
-                state: "unknown",
-                dns_stale: false,
-            }),
-            Err(e) => {
-                eprintln!("bento: warning: {e:#}");
-                out.push(Record {
-                    name,
-                    state: "unknown",
-                    dns_stale: false,
-                });
-            }
+            Ok(Some(st)) => out.push(record(&st).await?),
+            Ok(None) => {}
+            Err(e) => eprintln!("bento: warning: {e:#}"),
         }
     }
     Ok(out)
@@ -840,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn rm_refuses_a_dir_without_its_record() {
+    fn a_dir_without_its_record_is_no_box() {
         let d = std::env::temp_dir().join(format!("bento-rm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let inst = Instance::resolve(Some(d.join("bh").as_os_str()), Some(d.as_os_str())).unwrap();
@@ -849,13 +766,17 @@ mod tests {
             .unwrap();
         let code = |r: Result<()>| r.err().map(|e| fail::code_of(&e));
         assert_eq!(code(rt.block_on(rm(&inst, "x", false))), Some(fail::NO_BOX));
+        assert_eq!(code(rt.block_on(rm(&inst, "x", true))), None);
+        // what an rm interrupted after the record leaves
         std::fs::create_dir_all(inst.box_dir("x")).unwrap();
-        std::fs::write(inst.box_dir("x").join("data.img"), "disk").unwrap();
+        assert_eq!(code(rt.block_on(rm(&inst, "x", false))), Some(fail::NO_BOX));
+        assert!(rt.block_on(ls(&inst)).unwrap().is_empty());
+        // a record bento can't read: only --force removes it
+        std::fs::write(state::record_path(&inst, "x"), "{").unwrap();
         assert_eq!(code(rt.block_on(rm(&inst, "x", false))), Some(fail::OTHER));
-        assert!(
-            inst.box_dir("x").join("data.img").exists(),
-            "nothing removed"
-        );
+        assert!(inst.box_dir("x").exists());
+        assert_eq!(code(rt.block_on(rm(&inst, "x", true))), None);
+        assert!(!inst.box_dir("x").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

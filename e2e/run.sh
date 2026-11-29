@@ -238,7 +238,15 @@ check "... served by its own nix-daemon" sh -c "'$B' exec p0-a -- nix store info
 check "... which builds" sh -c "'$B' exec p0-a -- nix build --no-link --print-out-paths --impure --expr 'derivation { name = \"e2e\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [\"-c\" \"echo \$RANDOM > \$out\"]; }' </dev/null >/dev/null 2>&1"
 check "ls shows p0-a running" sh -c "'$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"running\"'"
 expect_code "create of an existing name is 123" 123 bento create p0-a
-expect_code "create p0-b" 0 bento create p0-b
+# the record is the box: a create that is killed leaves a box, which start
+# finishes
+"$B" create p0-b </dev/null >/dev/null 2>&1 &
+CREATE_PID=$!
+sleep 3
+kill -9 $CREATE_PID 2>/dev/null; wait $CREATE_PID 2>/dev/null
+check "a killed create leaves a box" sh -c "'$B' ls --json | grep -Eq '\"name\":\"p0-b\",\"state\":\"(running|stopped)\"'"
+expect_code "... which start finishes" 0 bento start p0-b
+check "... and which runs commands" test "$(out_of p0-b -- printenv E2E_ENV)" = one
 
 section "exec"
 head -c 16777216 /dev/urandom >"$H/blob"

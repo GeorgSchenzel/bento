@@ -18,12 +18,15 @@ Linux (x86_64, aarch64) with KVM. macOS is for later.
 ## Commands
 
 ```
-bento create <name>                      make a box and boot it once
+bento create <name>                      make a box and boot it; one whose boot fails or is killed
+                                         stays, stopped (`start` boots it)
 bento start <name>                       boot a stopped box
 bento restart <name>                     stop + start: applies a changed config
 bento stop <name>                        each cell stops (its dockerd stops its containers), then
                                          processes get SIGHUP, then SIGKILL after 5 s
-bento rm <name> [--force]                the box, its data disk and its state
+bento rm <name> [--force]                the box, its data disk (every cell's dir: pushed or not) and
+                                         its record, that last: an interrupted rm is run again; --force:
+                                         a missing box is fine, a step that fails is a warning
 bento exec <name> [--cell <cell>] [--no-start] [-i] [-t] [-w dir] [-e K=V]… -- <cmd> [args…]
 bento enter <name> [--cell <cell>] [--no-start] [-w dir]   bash in the box or the cell
 bento cell create <name> <cell> [-e K=V]…   boots the box if it is stopped
@@ -33,7 +36,7 @@ bento cell stop <name> <cell>            its processes get SIGHUP, then SIGKILL 
 bento cell ls <name> [--json]            each cell, `up` or `down`; never boots the box
 bento cell ports <name> <cell> [--json]  the TCP ports something listens on in it, with their URLs;
                                          never boots the box (a stopped one lists none)
-bento ls [--json]                        a box's state, stale DNS
+bento ls [--json]                        each box, `running` or `stopped`, stale DNS
 bento gc <name>                          collect the garbage of the box's nix store (never by itself)
 ```
 
@@ -164,9 +167,10 @@ config changed): `tools` and `copy` at each boot; a boot after what msb sets
 up changed (the image, `files`, `git`, `channels`) recreates the box, which
 resets its rootfs (its data disk and store stay).
 
-Unknown keys fail commands that may boot (125); the others read the config
-only when they need it, and then warn. Keys of earlier versions are unknown
-keys now: delete `proxy` (the proxy's port is 7080).
+The commands that may boot read the config, and fail on an unknown key
+(125); the others (`stop`, `rm`, `ls`, `cell ls`, `cell stop`, `cell ports`)
+don't read it. Keys of earlier versions are unknown keys now: delete `proxy`
+(the proxy's port is 7080).
 
 ## Development
 

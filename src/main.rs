@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Make a box and boot it once
+    /// Make a box and boot it (one whose boot fails stays, stopped)
     Create { name: String },
     /// Boot a stopped box (a running one: warn when its DNS is stale)
     Start { name: String },
@@ -44,10 +44,10 @@ enum Command {
     Restart { name: String },
     /// Stop a box (its processes get SIGHUP, then SIGKILL after 5 s)
     Stop { name: String },
-    /// Remove a box, its data disk and its state
+    /// Remove a box: its sandbox, its data disk, then its record
     Rm {
         name: String,
-        /// Also for broken states; a missing box is fine
+        /// A missing box is fine; a step that fails is a warning
         #[arg(long)]
         force: bool,
     },
