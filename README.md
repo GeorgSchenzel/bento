@@ -118,6 +118,32 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   the config is `$BENTO_HOME/config.yaml` and must set `instance` (prefix,
   loopback range).
 
+## Install
+
+With home-manager, on a Linux host with KVM (`/dev/kvm` usable by the user):
+
+```nix
+# flake.nix
+inputs.bento.url = "github:GeorgSchenzel/bento";
+# home-manager
+imports = [ inputs.bento.homeManagerModules.bento ];
+programs.bento.enable = true;   # the rest: Config, below
+```
+
+The module installs the package (its msb runtime with it) and writes the config.
+Nothing runs until a box is created.
+
+What must outlive a reboot (with impermanence: persist it):
+
+- `~/.local/share/bento` (`BENTO_HOME`): every box's record and data disk, and msb's
+  own home. The data disk holds the workspace, the box's HOME (the agents' sessions) and
+  its nix store, so **work that is not pushed lives here**. Several GB per box; the
+  disks are sparse files, so keep it on a filesystem that keeps holes.
+- The token files the config names (`git`, the agents' accounts and keys), wherever
+  your secrets tool puts them.
+
+Not needed: `~/.config/bento/config.yaml` (home-manager writes it).
+
 ## Config
 
 `~/.config/bento/config.yaml`, written by home-manager:
