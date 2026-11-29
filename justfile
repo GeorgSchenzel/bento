@@ -1,6 +1,6 @@
-# Unit tests (no VM needed).
+# Unit tests (no VM needed), in the devenv shell.
 test:
-    nix develop --no-pure-eval -c cargo test
+    devenv shell -- cargo test
 
 # bento's VM tests under a scratch BENTO_HOME (/tmp/bento-e2e), against the
 # box the last run left there; `just e2e cells proxy` runs those sections
