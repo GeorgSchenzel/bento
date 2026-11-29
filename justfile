@@ -2,7 +2,13 @@
 test:
     nix develop --no-pure-eval -c cargo test
 
-# bento's VM tests under a scratch BENTO_HOME (/tmp/bento-e2e). Runs on the
-# host, never in a box; see e2e/run.sh.
-e2e:
-    e2e/run.sh
+# bento's VM tests under a scratch BENTO_HOME (/tmp/bento-e2e), against the
+# box the last run left there; `just e2e cells proxy` runs those sections
+# only. Runs on the host, never in a box; see e2e/run.sh.
+e2e *sections:
+    e2e/run.sh {{sections}}
+
+# The same from nothing: the box is made again (its nix store, a few GB) and
+# removed at the end.
+e2e-full:
+    e2e/run.sh full

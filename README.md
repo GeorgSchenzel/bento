@@ -179,9 +179,15 @@ same `{guest, host}`, copied at each boot instead of mounted read-only).
 ## Development
 
 ```sh
-just test   # unit tests, no VM
-just e2e    # VM tests under a scratch BENTO_HOME (/tmp/bento-e2e); host only
+just test        # unit tests, no VM
+just e2e         # VM tests under a scratch BENTO_HOME (/tmp/bento-e2e); host only
+just e2e cells   # one section (or several) of them
+just e2e-full    # all of them from nothing, the box removed at the end
 ```
+
+`just e2e` keeps its box (stopped) and the box's data disk between runs, so
+only the first run builds a nix store; each section sets up what it needs and
+runs alone.
 
 The SDK is used without its `download-binaries` feature: a build never
 installs a runtime into `~/.microsandbox`. The runtime comes from the nix
