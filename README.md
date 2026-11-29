@@ -184,12 +184,15 @@ don't read it.
 just test        # unit tests, no VM
 just e2e         # VM tests under a scratch BENTO_HOME (/tmp/bento-e2e); host only
 just e2e cells   # one section (or several) of them
-just e2e-full    # all of them from nothing, the box removed at the end
+just e2e-full    # all of them from nothing, with the nix package; the box removed at the end
 ```
 
 `just e2e` keeps its box (stopped) and the box's data disk between runs, so
 only the first run builds a nix store; each section sets up what it needs and
-runs alone.
+runs alone. It tests the dev shell's `cargo build` (`target/debug/bento`,
+with the package's msb runtime), which takes seconds after a change;
+`just e2e-full` builds and tests the package, what gets installed.
+`E2E_BUILD=nix` or `E2E_BUILD=cargo` chooses for any run.
 
 The SDK is used without its `download-binaries` feature: a build never
 installs a runtime into `~/.microsandbox`. The runtime comes from the nix

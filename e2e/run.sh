@@ -9,15 +9,20 @@
 #
 # Sections: cli box exec disk enter channels cells proxy git agents gc rm.
 #
-# The setup builds bento (`nix build .#bento`), writes a scratch instance
-# config (prefix p0-, loopback 127.78.0.0/24) and makes sure the box p0-a
-# runs; when it isn't there it is created, which builds its nix store (a few
-# GB) on its data disk. The box is stopped at the end and stays, with its
-# disk, for the next run (`rm -rf` the scratch home to be rid of it). Each
-# section starts by putting what it needs in the box as it wants it, so any
-# one runs alone. Every host process the run started is killed (by PID) on
-# exit. The scratch instance has its own msb home: the live boxes are never
-# touched.
+# The setup builds bento, writes a scratch instance config (prefix p0-,
+# loopback 127.78.0.0/24) and makes sure the box p0-a runs; when it isn't
+# there it is created, which builds its nix store (a few GB) on its data disk.
+# The box is stopped at the end and stays, with its disk, for the next run
+# (`rm -rf` the scratch home to be rid of it). Each section starts by putting
+# what it needs in the box as it wants it, so any one runs alone. Every host
+# process the run started is killed (by PID) on exit. The scratch instance has
+# its own msb home: the live boxes are never touched.
+#
+# Which bento: against the kept box, the dev shell's `cargo build`
+# (target/debug/bento, a few seconds after a change) with the package's msb
+# runtime, which doesn't depend on bento's source; `full` builds and tests the
+# package itself (`nix build .#bento`), what gets installed. E2E_BUILD says
+# otherwise.
 #
 # Optional:
 #   E2E_GITHUB_TOKEN, E2E_GITLAB_TOKEN  token file paths for github.com and
@@ -32,8 +37,7 @@
 #     E2E_OPENCODE_KEY (default ~/.config/bento/secrets/opencode-key), the API
 #     key file of provider E2E_OPENCODE_PROVIDER (default zai-coding-plan),
 #     and E2E_OPENCODE_MODEL (default: opencode's own choice)
-#   E2E_BENTO=<binary>  test that bento (e.g. target/debug/bento) with the
-#     package's msb runtime, instead of building the package
+#   E2E_BUILD=cargo|nix  which bento, whatever the run
 #   E2E_BENTO_HOME, E2E_LOOPBACK  override the scratch instance
 set -uo pipefail
 
@@ -114,15 +118,22 @@ trap 'cleanup; exit $?' EXIT
 trap 'exit 130' INT TERM
 
 section "setup: build"
-if [ -n "${E2E_BENTO:-}" ]; then
-  RT=$(nix build "$ROOT#bento.runtime" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
-  export MSB_PATH=$RT/bin/msb MSB_LIBKRUNFW_PATH
-  MSB_LIBKRUNFW_PATH=$(echo "$RT"/lib/libkrunfw.so.*.*.*)
-  B=$E2E_BENTO
-else
-  OUT=$(nix build "$ROOT#bento" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
-  B=$OUT/bin/bento
-fi
+case ${E2E_BUILD:-${FULL:+nix}} in
+  nix)
+    OUT=$(nix build "$ROOT#bento" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
+    B=$OUT/bin/bento
+    ;;
+  cargo | "")
+    # as the package's wrapper has it: the runtime from the package, git on PATH
+    # (checked above)
+    RT=$(nix build "$ROOT#bento.runtime" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
+    export MSB_PATH=$RT/bin/msb MSB_LIBKRUNFW_PATH
+    MSB_LIBKRUNFW_PATH=$(echo "$RT"/lib/libkrunfw.so.*.*.*)
+    (cd "$ROOT" && devenv shell -- cargo build) || { echo "build failed"; exit 1; }
+    B=$ROOT/target/debug/bento
+    ;;
+  *) echo "E2E_BUILD is cargo or nix" >&2; exit 2 ;;
+esac
 
 # --- the scratch instance's config ---------------------------------------
 REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes']['nixpkgs']['locked']['rev'])")
