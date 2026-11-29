@@ -22,7 +22,7 @@ use crate::util;
 
 /// Bump when what a box's msb spec means changes: recreates every box at
 /// its next boot (keeping its data disk).
-const BOX_SPEC_VERSION: &str = "box-v4.0";
+const BOX_SPEC_VERSION: &str = "box-v5.0";
 /// Image of every box, pinned by its platform's manifest digest (msb 0.8
 /// checks a pinned digest against the platform manifest it pulls, so the
 /// multi-arch index digest, sha256:ff480dbb…, never matches). The box's store
@@ -311,32 +311,13 @@ pub fn ensure_disk(path: &Path, gib: u64) -> Result<()> {
     Ok(())
 }
 
-/// The msb mounts of a box, for the spec fingerprint.
+/// What msb sets up for a box beyond its image and size: the spec.
 struct Mounts {
     disk: PathBuf,
-    git: Vec<(String, PathBuf)>,
     channels: Vec<(PathBuf, u32)>,
 }
 
 fn mounts(config: &Config, disk: &Path) -> Result<Mounts> {
-    let mut git = vec![];
-    for (i, (host, tok)) in config.git.iter().enumerate() {
-        match std::fs::canonicalize(tok) {
-            Ok(tok) => git.push((guest::git_mount(i), tok)),
-            // a missing token file leaves that host without credentials, it
-            // doesn't fail the boot (only `copy` and tools do)
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!(
-                "bento: warning: git.{host}: {}: no such file; {host} gets no credentials",
-                tok.display()
-            ),
-            Err(err) => {
-                return Err(fail(
-                    fail::OTHER,
-                    format!("git.{host}: {}: {err}", tok.display()),
-                ))
-            }
-        }
-    }
     for e in &config.copy {
         std::fs::metadata(&e.host)
             .map_err(|err| fail(fail::OTHER, format!("copy: {}: {err}", e.host.display())))?;
@@ -348,16 +329,14 @@ fn mounts(config: &Config, disk: &Path) -> Result<Mounts> {
         .collect();
     Ok(Mounts {
         disk: disk.to_path_buf(),
-        git,
         channels,
     })
 }
 
 fn spec_of(m: &Mounts) -> String {
     let desc = format!(
-        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{}",
+        "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{}",
         m.disk,
-        m.git,
         m.channels,
         guest::PROXY_PORT
     );
@@ -433,9 +412,6 @@ async fn create_sandbox(st: &BoxState, m: &Mounts, spec: &str) -> Result<Sandbox
         // the internet and msb's DNS; never the host's own services
         .network(|n| n.policy(NetworkPolicy::from_profiles([NetworkProfile::Public])))
         .volume(guest::DATA, |v| v.disk(&m.disk).fstype("ext4"));
-    for (guest, host) in &m.git {
-        b = b.volume(guest.clone(), |v| v.bind(host).readonly());
-    }
     for (sock, port) in &m.channels {
         b = b.vsock(sock, *port);
     }
@@ -502,13 +478,13 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
     let input = BootInput {
         config,
         home,
-        git_present: config.git.iter().map(|(_, tok)| tok.exists()).collect(),
         identity: git_identity(),
     };
     exec::script(sb, &guest::boot_script(&input), &[], &env)
         .await?
         .check("booting the box")
         .map_err(|e| fail(fail::OTHER, format!("{e:#}")))?;
+    git_tokens(config, sb).await?;
     for e in &config.copy {
         if e.if_missing && exists(sb, &e.guest).await? {
             continue;
@@ -521,6 +497,33 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
         .check("booting the box")?;
     st.host_dns = util::host_dns();
     state::save(instance, st)?;
+    Ok(())
+}
+
+/// Each git host's token, read from its file now and put in the box under
+/// the host's name (guest::GIT, where the box's credential helper looks). A
+/// missing token file leaves that host without credentials, it doesn't fail
+/// the boot (only `copy` and tools do).
+async fn git_tokens(config: &Config, sb: &Sandbox) -> Result<()> {
+    for (host, path) in &config.git {
+        match std::fs::read(path) {
+            Ok(token) => sb
+                .fs()
+                .write(&format!("{}/{host}", guest::GIT), token)
+                .await
+                .with_context(|| format!("git.{host}: its token"))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!(
+                "bento: warning: git.{host}: {}: no such file; {host} gets no credentials",
+                path.display()
+            ),
+            Err(err) => {
+                return Err(fail(
+                    fail::OTHER,
+                    format!("git.{host}: {}: {err}", path.display()),
+                ))
+            }
+        }
+    }
     Ok(())
 }
 
@@ -768,32 +771,21 @@ mod tests {
     }
 
     #[test]
-    fn mounts_never_include_a_writable_host_dir() {
-        // the spec's mounts: the disk image and read-only token files;
-        // nothing else from the host
+    fn nothing_of_the_host_is_mounted_but_the_disk() {
+        // the spec's mounts: the disk image; git tokens and `copy` entries
+        // are pushed at boot, and change no spec
         let d = std::env::temp_dir().join(format!("bento-mounts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("cfgdir")).unwrap();
-        std::fs::write(d.join("tok"), "t").unwrap();
         let inst = Instance::resolve(None, Some(d.as_os_str())).unwrap();
+        let c = config::parse(None, &inst).unwrap();
+        let m = mounts(&c, Path::new("/d.img")).unwrap();
         let text = format!(
             "git: {{github.com: {0}/tok}}\ncopy: [{{guest: /etc/y, host: {0}/cfgdir}}]",
             d.display()
         );
-        let c = config::parse(Some(&text), &inst).unwrap();
-        let m = mounts(&c, Path::new("/d.img")).unwrap();
-        assert_eq!(m.git.len(), 1);
-        // a missing git token file is a warning: that host is left out
-        let text = format!(
-            "git: {{github.com: {0}/tok, gitlab.com: {0}/no-such-token}}",
-            d.display()
-        );
-        let c = config::parse(Some(&text), &inst).unwrap();
-        let m = mounts(&c, Path::new("/d.img")).unwrap();
-        assert_eq!(
-            m.git,
-            vec![(guest::git_mount(0), d.join("tok").canonicalize().unwrap())]
-        );
+        let with = config::parse(Some(&text), &inst).unwrap();
+        assert_eq!(spec_of(&mounts(&with, Path::new("/d.img")).unwrap()), spec_of(&m));
         // a missing host path fails the boot
         let bad = config::parse(
             Some("copy: [{guest: /etc/x, host: /nonexistent/bento}]"),

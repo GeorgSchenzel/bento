@@ -169,13 +169,14 @@ print(json.dumps(c))' "$OPENCODE_PROVIDER" "$OPENCODE_KEY_VAR" "${E2E_OPENCODE_M
   A_ENVF+="  CLAUDE_CODE_OAUTH_TOKEN: $CLAUDE_TOKEN"$'\n'"  CLAUDE_ACCOUNT_E2E_TOKEN: $CLAUDE_TOKEN"$'\n'
   A_ENVF+="  $OPENCODE_KEY_VAR: $OPENCODE_KEY"$'\n'
 fi
-# write_config [<env lines> [<git lines>]]
+# write_config [<env lines> [<git lines> [<channel lines>]]]
 write_config() {
   cat >"$BH/config.yaml" <<EOF
 instance: {prefix: p0-, loopback: $NET}
 disk_gib: 8
 channels:
   e2e: {socket: $H/echo.sock}
+${3:-}
 tools:
 $TOOLS
 copy:
@@ -318,7 +319,11 @@ id1"
   check "copy if_missing: the box's version stays" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-edited
   KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
   write_config "  E2E_ENV2: x" "  git2.e2e.invalid: $H/fake-token"
-  expect_code "a changed spec (a new git host) recreates" 0 bento restart p0-a
+  expect_code "restart with a new git host" 0 bento restart p0-a
+  check "... without a recreate" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
+  check "... its token is there" sh -c "printf 'protocol=https\nhost=git2.e2e.invalid\n\n' | '$B' exec p0-a -i -- git credential fill 2>/dev/null | grep -qx password=fake-token-1"
+  write_config "  E2E_ENV2: x" "" "  e2e2: {socket: $H/echo.sock}"
+  expect_code "a changed spec (a new channel) recreates" 0 bento restart p0-a
   check "... said so" grep -q "recreating (its spec changed" "$H/last.err"
   check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
   check "after a recreate: workspace, HOME, hc's state" \
@@ -326,7 +331,7 @@ id1"
 h
 id1"
   expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
-  check "after a recreate: the new spec" sh -c "printf 'protocol=https\nhost=git2.e2e.invalid\n\n' | '$B' exec p0-a -i -- git credential fill 2>/dev/null | grep -qx password=fake-token-1"
+  check "after a recreate: the new spec" bx p0-a -- test -S /run/bento/e2e2.sock
   check "after a recreate: the store stays" sh -c "test -n '$KEEP' && '$B' exec p0-a -- nix path-info '$KEEP' </dev/null >/dev/null 2>&1"
   # the config every section starts from (the box's spec follows at its next boot)
   write_config
@@ -554,7 +559,7 @@ s_git() {
 host=git.e2e.invalid
 username=oauth2
 password=fake-token-1"
-  check "git: no helper for a host whose token file is missing" \
+  check "git: no answer for a host whose token file is missing" \
     sh -c "! printf 'protocol=https\nhost=missing.e2e.invalid\n\n' | '$B' exec p0-a -i -e GIT_TERMINAL_PROMPT=0 -- git credential fill >/dev/null 2>&1"
   # a real token: compared by hash, never printed
   pw_hash() { sed -n 's/^password=//p' | tr -d '\n' | sha256sum; }

@@ -170,9 +170,10 @@ the boot, naming the path.
 Every exec reads the config: `env` and `env_files` (and the tools' PATH)
 apply at the next exec, also in a running box. The rest applies at a box's
 next boot, so `bento restart` applies it (bento doesn't track whether the
-config changed): `tools` and `copy` at each boot; a boot after what msb sets
-up changed (the image, `git`, `channels`) recreates the box, which
-resets its rootfs (its data disk and store stay).
+config changed): `tools`, `copy` and `git` at each boot (a token is read
+from its file then, and kept in the box's memory only); a boot after what msb
+sets up changed (the image, `channels`) recreates the box, which resets its
+rootfs (its data disk and store stay).
 
 The commands that may boot read the config, and fail on an unknown key
 (125); the others (`stop`, `rm`, `ls`, `cell ls`, `cell stop`, `cell ports`)

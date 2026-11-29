@@ -27,8 +27,11 @@ pub const CELL_TOOL: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-cell";
 
 /// The data disk, as msb mounts it; its subdirs are bound at boot.
 pub const DATA: &str = "/bento/data";
-/// Git token files (read-only), one per host.
-pub const GIT: &str = "/bento/git";
+/// The git tokens, one file per host, named after it: put there at each boot
+/// (on the /var/run tmpfs: never on a disk), read by GIT_HELPER.
+pub const GIT: &str = "/var/run/bento-git";
+/// git's credential helper in a box (tools/git-credential.sh).
+pub const GIT_HELPER: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-git-credential";
 /// Channel sockets.
 pub const CHANNELS: &str = "/run/bento";
 /// bento's own sockets, logs and pids in the box.
@@ -45,10 +48,6 @@ pub const WORKSPACE: &str = "/workspace";
 /// A cell's dir.
 pub fn cell_dir(cell: &str) -> String {
     format!("{WORKSPACE}/{cell}")
-}
-
-pub fn git_mount(i: usize) -> String {
-    format!("{GIT}/{i}")
 }
 
 /// bento's own env, set in every process it starts (the names are
@@ -121,18 +120,21 @@ fn git_value(v: &str) -> String {
     format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// The box's system git config: a credential helper per configured host
-/// whose token file is there (`present[i]`; missing ones were warned about),
-/// the host's identity if it has one.
-pub fn gitconfig(config: &Config, present: &[bool], identity: Option<(&str, &str)>) -> String {
+/// The box's system git config: the credential helper (it answers for the
+/// hosts that have a token), the username each configured host expects, the
+/// host's identity if it has one.
+pub fn gitconfig(config: &Config, identity: Option<(&str, &str)>) -> String {
     let mut out = String::new();
-    for (i, (host, _)) in config.git.iter().enumerate() {
-        if !present.get(i).copied().unwrap_or(false) {
-            continue;
-        }
+    if !config.git.is_empty() {
         out.push_str(&format!(
-            "[credential \"https://{host}\"]\n\thelper =\n\thelper = {}\n",
-            git_value(&format!("/etc/bento/git-credential-{i}"))
+            "[credential]\n\thelper =\n\thelper = {}\n",
+            git_value(GIT_HELPER)
+        ));
+    }
+    for (host, _) in &config.git {
+        out.push_str(&format!(
+            "[credential \"https://{host}\"]\n\tusername = {}\n",
+            git_user(host)
         ));
     }
     if let Some((name, email)) = identity {
@@ -145,21 +147,10 @@ pub fn gitconfig(config: &Config, present: &[bool], identity: Option<(&str, &str
     out
 }
 
-/// A credential helper script: answers `get` with the token file's content.
-pub fn git_helper(i: usize, host: &str) -> String {
-    format!(
-        "#!{BASH}\n[ \"$1\" = get ] || exit 0\nprintf 'username=%s\\npassword=%s\\n' {} \"$(cat {})\"\n",
-        git_user(host),
-        git_mount(i)
-    )
-}
-
 /// What the boot script needs beyond the config.
 pub struct BootInput<'a> {
     pub config: &'a Config,
     pub home: &'a Path,
-    /// For each `git` entry: whether its token file is there (and mounted).
-    pub git_present: Vec<bool>,
     pub identity: Option<(String, String)>,
 }
 
@@ -193,19 +184,8 @@ bindto {DATA}/home {home}
         .map(|(n, e)| (n.as_str(), e.as_str()));
     s.push_str(&format!(
         "printf %s {} > {GITCONFIG}\n",
-        q(&gitconfig(c, &input.git_present, identity))
+        q(&gitconfig(c, identity))
     ));
-    s.push_str("rm -f /etc/bento/git-credential-*\n");
-    for (i, (host, _)) in c.git.iter().enumerate() {
-        if !input.git_present.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let path = format!("/etc/bento/git-credential-{i}");
-        s.push_str(&format!(
-            "printf %s {} > {path}\nchmod 755 {path}\n",
-            q(&git_helper(i, host))
-        ));
-    }
     // channels: the route survives a stop, the shim and its socket don't
     // (a stale socket file stays: remove it first). The shim's settings work
     // around msb's vsock bugs A and B (phase0.md).
@@ -227,6 +207,7 @@ bindto {DATA}/home {home}
     // resolver).
     s.push_str(&format!(
         r#"mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
+mkdir -m 700 -p {GIT}
 {CELL_TOOL} boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
 "#
     ));
@@ -247,6 +228,10 @@ pub const FLAKE_FILES: &[(&str, &str)] = &[
     ("bento-run.c", include_str!("../tools/bento-run.c")),
     ("bento-cell.sh", include_str!("../tools/bento-cell.sh")),
     ("bento-proxy.py", include_str!("../tools/bento-proxy.py")),
+    (
+        "git-credential.sh",
+        include_str!("../tools/git-credential.sh"),
+    ),
 ];
 
 /// The tools flake's fingerprint: BOOTSTRAP rebuilds the tools when it changes.
@@ -437,39 +422,43 @@ git: {github.com: /t1, gitlab.com: /t2}
     }
 
     #[test]
-    fn gitconfig_quotes_identity() {
-        let g = gitconfig(&cfg(), &[true, true], Some(("A \"b\" \\c\n[core]", "a@b")));
-        assert!(g.contains("[credential \"https://github.com\"]"));
-        assert!(g.contains("helper = \"/etc/bento/git-credential-1\""));
-        // a host whose token file is missing gets no helper
-        let partial = gitconfig(&cfg(), &[true, false], None);
-        assert!(partial.contains("git-credential-0") && !partial.contains("git-credential-1"));
+    fn gitconfig_names_the_helper_and_quotes_the_identity() {
+        let g = gitconfig(&cfg(), Some(("A \"b\" \\c\n[core]", "a@b")));
+        assert!(g.starts_with(&format!(
+            "[credential]\n\thelper =\n\thelper = \"{GIT_HELPER}\"\n"
+        )));
+        assert!(g.contains("[credential \"https://github.com\"]\n\tusername = x-access-token\n"));
+        assert!(g.contains("[credential \"https://gitlab.com\"]\n\tusername = oauth2\n"));
         assert!(g.contains("name = \"A \\\"b\\\" \\\\c[core]\""));
         assert_eq!(g.matches("[core]").count(), 1); // inside a quoted value only
         assert!(!g.contains("\n[core]"));
-        let h = git_helper(0, "github.com");
-        assert!(h.contains("x-access-token") && h.contains("/bento/git/0"));
-        assert!(git_helper(1, "gitlab.com").contains("oauth2"));
+        // no git hosts: no helper
+        assert_eq!(gitconfig(&Config::default(), None), "");
     }
 
     #[test]
-    fn git_helper_runs() {
+    fn the_git_helper_answers_get_for_a_host_with_a_token() {
         let dir = std::env::temp_dir().join(format!("bento-gh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let tok = dir.join("tok");
-        std::fs::write(&tok, "secret-1\n").unwrap();
-        let script = git_helper(0, "github.com")
-            .replace(&format!("#!{BASH}\n"), "")
-            .replace("/bento/git/0", tok.to_str().unwrap());
-        let run = |arg: &str| {
-            let out = std::process::Command::new("sh")
-                .args(["-c", &script, "sh", arg])
-                .output()
+        std::fs::write(dir.join("git.example.org:8443"), "secret-1\n").unwrap();
+        let script = include_str!("../tools/git-credential.sh").replace(GIT, dir.to_str().unwrap());
+        let run = |arg: &str, host: &str| {
+            use std::io::Write as _;
+            let mut c = std::process::Command::new("bash")
+                .args(["-c", &script, "bash", arg])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
                 .unwrap();
-            String::from_utf8(out.stdout).unwrap()
+            let input = format!("protocol=https\nhost={host}\nusername=oauth2\n\n");
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()
         };
-        assert_eq!(run("get"), "username=x-access-token\npassword=secret-1\n");
-        assert_eq!(run("store"), "");
+        assert_eq!(run("get", "git.example.org:8443"), "password=secret-1\n");
+        assert_eq!(run("store", "git.example.org:8443"), "");
+        for other in ["other.example.org", "../git.example.org:8443", ""] {
+            assert_eq!(run("get", other), "", "{other}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -479,7 +468,6 @@ git: {github.com: /t1, gitlab.com: /t2}
         let s = boot_script(&BootInput {
             config: &c,
             home: Path::new("/home/u/it's $(x)"),
-            git_present: vec![true; 2],
             identity: Some(("n".into(), "e".into())),
         });
         assert!(s.contains("bindto /bento/data/home '/home/u/it'\\''s $(x)'\n"));
