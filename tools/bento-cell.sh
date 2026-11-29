@@ -331,7 +331,8 @@ case $cmd in
     ;;
   ports)
     # TCP listeners in the cell's namespace, IPv4 and IPv6, each port once;
-    # the URL is the proxy's name for it
+    # the URL is the proxy's name for it in the box (the host's `cell ports`
+    # makes its own, with the config's url_port)
     need "${1:-}"
     [ -e "$NETNS/$1" ] || exit 0
     nsenter --net="$NETNS/$1" ss -ltnH | sed -nE 's/^\S+\s+\S+\s+\S+\s+\S*:([0-9]+)\s.*/\1/p' | sort -nu |

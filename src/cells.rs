@@ -141,30 +141,40 @@ pub struct PortView {
 }
 
 /// `cell ports`: the TCP ports something listens on in the cell's network
-/// namespace now, sorted, each once. Never boots the box: a stopped box's
-/// list is empty.
+/// namespace now, sorted, each once, with their URLs on the host (the
+/// config's `url_port`). Never boots the box: a stopped box's list is empty.
 pub async fn ports(instance: &Instance, box_name: &str, cell: &str) -> Result<Vec<PortView>> {
     names::check_cell(cell)?;
     names::check_box(box_name)?;
+    let config = boxes::load_config(instance)?;
     let Some(sb) = boxes::if_running(instance, box_name).await?.1 else {
         return Ok(vec![]);
     };
     let out = tool(&sb, box_name, &["ports", cell]).await?;
-    Ok(parse_ports(&out.stdout))
+    Ok(parse_ports(&out.stdout, cell, config.url_port))
 }
 
-/// bento-cell's `<port> <url>` lines.
-fn parse_ports(out: &[u8]) -> Vec<PortView> {
+/// bento-cell's `<port> <url>` lines; its URL is the box's own (the
+/// proxy's port, what works in the box), so the host's is made here.
+fn parse_ports(out: &[u8], cell: &str, url_port: u16) -> Vec<PortView> {
     String::from_utf8_lossy(out)
         .lines()
         .filter_map(|l| {
-            let (port, url) = l.split_once(' ')?;
+            let port: u16 = l.split_once(' ')?.0.parse().ok()?;
             Some(PortView {
-                port: port.parse().ok()?,
-                url: url.to_string(),
+                port,
+                url: url(cell, port, url_port),
             })
         })
         .collect()
+}
+
+/// The URL of a cell's port through the box's proxy, on the host.
+pub fn url(cell: &str, port: u16, url_port: u16) -> String {
+    match url_port {
+        80 => format!("http://{port}.{cell}.stew/"),
+        p => format!("http://{port}.{cell}.stew:{p}/"),
+    }
 }
 
 #[cfg(test)]
@@ -174,7 +184,11 @@ mod tests {
     #[test]
     fn listening_ports() {
         assert_eq!(
-            parse_ports(b"5173 http://5173.c.stew:7080/\n8080 http://8080.c.stew:7080/\nbad\n"),
+            parse_ports(
+                b"5173 http://5173.c.stew:7080/\n8080 http://8080.c.stew:7080/\nbad\n",
+                "c",
+                7080
+            ),
             [
                 PortView {
                     port: 5173,
@@ -186,7 +200,18 @@ mod tests {
                 }
             ]
         );
-        assert!(parse_ports(b"").is_empty());
+        assert!(parse_ports(b"", "c", 7080).is_empty());
+    }
+
+    #[test]
+    fn url_port() {
+        // the host's port: 80 is none; the box's own line is not what's shown
+        assert_eq!(
+            parse_ports(b"8080 http://8080.c.stew:7080/\n", "c", 80)[0].url,
+            "http://8080.c.stew/"
+        );
+        assert_eq!(url("my-cell", 5173, 7080), "http://5173.my-cell.stew:7080/");
+        assert_eq!(url("my-cell", 5173, 8000), "http://5173.my-cell.stew:8000/");
     }
 
 }

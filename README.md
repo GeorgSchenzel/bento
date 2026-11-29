@@ -43,7 +43,10 @@ box is not running: a cell has no stopped state of its own. `--json`:
 `[{"name","dir","state"}]`. `cell ports` lists what listens in the cell's
 network namespace right now (IPv4 and IPv6 merged, each port once, sorted;
 a container's published port too): `--json`
-`[{"port":8080,"url":"http://8080.<cell>.stew:7080/"}]`.
+`[{"port":8080,"url":"http://8080.<cell>.stew:7080/"}]`. The URLs are the
+host's: their port is the config's `url_port` (default 7080, the proxy's;
+`80` prints none, for a host that sends port 80 to the proxy: Install). In
+the box the proxy's names work with `:7080` whatever it is.
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
 `--no-start`, 123 name exists, 125 any other bento failure; `exec` passes the command's
@@ -201,8 +204,8 @@ sets up changed (the image, `channels`) recreates the box, which resets its
 rootfs (its data disk and store stay).
 
 The commands that may boot read the config, and fail on an unknown key
-(125); the others (`stop`, `rm`, `ls`, `cell ls`, `cell stop`, `cell ports`)
-don't read it.
+(125), and so does `cell ports` (for `url_port`); the others (`stop`, `rm`,
+`ls`, `cell ls`, `cell stop`) don't read it.
 
 ## Development
 

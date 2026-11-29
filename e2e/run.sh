@@ -536,6 +536,12 @@ s_proxy() {
   check "... in plain text" test "$("$B" cell ports p0-a one)" = " 5173  http://5173.one.stew:7080/
  5175  http://5175.one.stew:7080/"
   check "... a container's published port too" sh -c "'$B' cell ports p0-a two --json | grep -q '{\"port\":5173,\"url\":\"http://5173.two.stew:7080/\"},.*{\"port\":8080,\"url\":\"http://8080.two.stew:7080/\"}'"
+  # url_port: the host's URLs only; the proxy stays on 7080
+  write_config && echo "url_port: 80" >>"$BH/config.yaml"
+  check "url_port 80: the host's URLs carry no port" test "$("$B" cell ports p0-a one)" = " 5173  http://5173.one.stew/
+ 5175  http://5175.one.stew/"
+  check "... the box's own URLs still carry 7080" sh -c "'$B' exec p0-a -- bento-cell ports one </dev/null | grep -qx '5173 http://5173.one.stew:7080/'"
+  write_config
   expect_code "cell ports of a missing cell is 121" 121 bento cell ports p0-a nope
   expect_code "cell ports of a missing box is 121" 121 bento cell ports p0-none one
   expect_code "restart" 0 bento restart p0-a

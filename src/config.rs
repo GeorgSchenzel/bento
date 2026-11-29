@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 
+use crate::guest;
 use crate::instance::Instance;
 use crate::names;
 
@@ -30,6 +31,10 @@ pub struct Config {
     pub env_files: Vec<(String, PathBuf)>,
     /// Git host (as in `https://<host>/…`) → token file.
     pub git: Vec<(String, PathBuf)>,
+    /// The port in the URLs `cell ports` prints on the host (80: none). The
+    /// proxy listens on guest::PROXY_PORT whatever it is: a host that sends
+    /// another port there does that itself.
+    pub url_port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +81,7 @@ impl Default for Config {
             env: vec![],
             env_files: vec![],
             git: vec![],
+            url_port: guest::PROXY_PORT,
         }
     }
 }
@@ -145,6 +151,7 @@ struct File {
     env_files: Pairs<String>,
     #[serde(default)]
     git: Pairs<String>,
+    url_port: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +240,12 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
             bail!("disk_gib: expected a whole number of GiB, 1 to 16384");
         }
         config.disk_gib = n;
+    }
+    if let Some(p) = file.url_port {
+        if p == 0 {
+            bail!("url_port: expected a port, 1 to 65535");
+        }
+        config.url_port = p;
     }
     for (name, ch) in file.channels.0 {
         let ok = !name.is_empty()
@@ -447,6 +460,7 @@ env_files:
 git:
   github.com: ~/.config/bento/secrets/github
   gitlab.example.com:8443: /etc/tok
+url_port: 80
 "#;
 
     #[test]
@@ -466,6 +480,8 @@ git:
         assert!(c.env.contains(&("N".into(), "3".into())));
         assert_eq!(c.git[1].0, "gitlab.example.com:8443");
         assert_eq!(c.channel_ports()[1].1, CHANNEL_PORT_BASE + 1);
+        assert_eq!(c.url_port, 80);
+        assert_eq!(Config::default().url_port, 7080);
     }
 
     #[test]
@@ -516,6 +532,8 @@ git:
             ("instance: {prefix: Bad}", "prefix"),
             ("disk_gib: 0", "disk_gib"),
             ("disk_gib: -1", "disk_gib"),
+            ("url_port: 0", "url_port"),
+            ("url_port: 65536", "url_port"),
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),
             ("channels: {a: {socket: rel}}", "absolute"),

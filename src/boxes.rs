@@ -37,9 +37,9 @@ pub const IMAGE: &str =
 const CPUS: u8 = 4;
 const MEMORY_MIB: u32 = 8192;
 
-/// The global config, for the commands that may boot (no other reads it):
-/// any error is 125.
-fn load_config(instance: &Instance) -> Result<Config> {
+/// The global config, for the commands that may boot and `cell ports` (no
+/// other reads it): any error is 125.
+pub fn load_config(instance: &Instance) -> Result<Config> {
     config::load(instance).map_err(|e| fail(fail::OTHER, format!("{e:#}")))
 }
 
