@@ -106,8 +106,6 @@ trap 'exit 130' INT TERM
 
 # --- the scratch instance's config ---------------------------------------
 REV=$(python3 -c "import json; print(json.load(open('$ROOT/flake.lock'))['nodes']['nixpkgs']['locked']['rev'])")
-mkdir -p "$H/ro"
-echo ro-content >"$H/ro/file"
 echo copy-1 >"$H/copy.txt"
 echo keep-1 >"$H/keep.txt"
 # a copied dir with links inside, one to a file and one to a dir outside it
@@ -127,7 +125,7 @@ GIT="  git.e2e.invalid: $H/fake-token"$'\n'"  missing.e2e.invalid: $H/no-such-to
 [ -f "$GL_TOKEN_FILE" ] && GIT+="  gitlab.com: $GL_TOKEN_FILE"$'\n'
 TOOLS="  hello: github:NixOS/nixpkgs/$REV#hello"$'\n'
 # what the home-manager presets add for the agents (nix/home-manager.nix)
-A_FILES="" A_COPY="" A_ENV="" A_ENVF=""
+A_COPY="" A_ENV="" A_ENVF=""
 if [ "${E2E_AGENTS:-}" = 1 ]; then
   CLAUDE_TOKEN=${E2E_CLAUDE_TOKEN:-$HOME/.config/bento/secrets/claude}
   OPENCODE_KEY=${E2E_OPENCODE_KEY:-$HOME/.config/bento/secrets/opencode-key}
@@ -143,8 +141,8 @@ c = {"$schema": "https://opencode.ai/config.json", "permission": {"*": "allow"},
      "provider": {sys.argv[1]: {"options": {"apiKey": "{env:%s}" % sys.argv[2]}}}}
 if sys.argv[3]: c["model"] = sys.argv[3]
 print(json.dumps(c))' "$OPENCODE_PROVIDER" "$OPENCODE_KEY_VAR" "${E2E_OPENCODE_MODEL:-}" >"$H/opencode-box.json"
-  A_FILES+="  - {guest: /etc/claude-code/managed-settings.json, host: $H/claude-managed.json}"$'\n'
-  A_FILES+="  - {guest: /etc/opencode-bento/opencode.json, host: $H/opencode-box.json}"$'\n'
+  A_COPY+="  - {guest: /etc/claude-code/managed-settings.json, host: $H/claude-managed.json}"$'\n'
+  A_COPY+="  - {guest: /etc/opencode-bento/opencode.json, host: $H/opencode-box.json}"$'\n'
   A_COPY+="  - {guest: ~/.claude/.claude.json, host: $H/claude-state.json, if_missing: true}"$'\n'
   A_ENV+="  CLAUDE_CONFIG_DIR: $HOME/.claude"$'\n'"  CLAUDE_CODE_SANDBOXED: \"1\""$'\n'
   A_ENV+="  OPENCODE_CONFIG: /etc/opencode-bento/opencode.json"$'\n'
@@ -159,11 +157,6 @@ channels:
   e2e: {socket: $H/echo.sock}
 tools:
 $TOOLS
-files:
-  - {guest: ~/.config/e2e-ro, host: $H/ro}
-  - {guest: /etc/e2e-ro-file, host: $H/ro/file}
-$A_FILES
-${2:-}
 copy:
   - {guest: /etc/e2e-copy, host: $H/copy.txt}
   - {guest: /etc/e2e-keep, host: $H/keep.txt, if_missing: true}
@@ -178,6 +171,7 @@ env_files:
 $A_ENVF
 git:
 $GIT
+${2:-}
 EOF
 }
 write_config ""
@@ -282,11 +276,7 @@ kill -9 $EXEC_PID 2>/dev/null; wait $EXEC_PID 2>/dev/null
 sleep 2
 check "a dropped connection hangs up the command" test "$(out_of p0-a -- cat /workspace/hup)" = hup
 
-section "files, copy, tools"
-check "files: read-only file content" test "$(out_of p0-a -- cat "$HOME/.config/e2e-ro/file")" = ro-content
-check "files: a single file" test "$(out_of p0-a -- cat /etc/e2e-ro-file)" = ro-content
-expect_code "files: a single file is not writable" 1 bx p0-a -- sh -c "echo x > /etc/e2e-ro-file || exit 1"
-expect_code "files: not writable" 1 bx p0-a -- sh -c "echo x > $HOME/.config/e2e-ro/file || exit 1"
+section "copy, tools"
 check "copy: copied in" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-1
 check "copy if_missing: copied in" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-1
 check "copy: links inside a dir are followed" test "$(out_of p0-a -- sh -c 'test ! -L /etc/e2e-copydir/f && test ! -L /etc/e2e-copydir/d && cat /etc/e2e-copydir/f /etc/e2e-copydir/d/inner')" = "linked-1
@@ -331,8 +321,8 @@ check "a changed env applies at the next exec, without a restart" test "$(out_of
 expect_code "restart after a changed env" 0 bento restart p0-a
 check "... without a recreate: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
 KEEP=$(out_of p0-a -- sh -c 'echo e2e-keep > /tmp/keep && nix store add-file /tmp/keep')
-write_config "  E2E_ENV2: x" "  - {guest: /etc/e2e-ro-2, host: $H/ro/file}"
-expect_code "a changed spec (a new files entry) recreates" 0 bento restart p0-a
+write_config "  E2E_ENV2: x" "  git2.e2e.invalid: $H/fake-token"
+expect_code "a changed spec (a new git host) recreates" 0 bento restart p0-a
 check "... said so" grep -q "recreating (its spec changed" "$H/last.err"
 check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
 check "after a recreate: workspace, HOME, hc's state" \
@@ -340,7 +330,7 @@ check "after a recreate: workspace, HOME, hc's state" \
 h
 id1"
 expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
-check "after a recreate: the new spec" test "$(out_of p0-a -- cat /etc/e2e-ro-2)" = ro-content
+check "after a recreate: the new spec" sh -c "printf 'protocol=https\nhost=git2.e2e.invalid\n\n' | '$B' exec p0-a -i -- git credential fill 2>/dev/null | grep -qx password=fake-token-1"
 check "after a recreate: the store stays" sh -c "test -n '$KEEP' && '$B' exec p0-a -- nix path-info '$KEEP' </dev/null >/dev/null 2>&1"
 
 section "enter, stop under a command"

@@ -25,9 +25,6 @@ pub const CELL_TOOL: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-cell";
 
 /// The data disk, as msb mounts it; its subdirs are bound at boot.
 pub const DATA: &str = "/bento/data";
-/// `files` entries, as msb mounts them (read-only); bound at their guest
-/// paths at boot.
-pub const FILES: &str = "/bento/files";
 /// Git token files (read-only), one per host.
 pub const GIT: &str = "/bento/git";
 /// Channel sockets.
@@ -56,11 +53,6 @@ pub fn cell_netns(cell: &str) -> String {
 /// A cell's DOCKER_HOST (bento-dockerd listens there).
 pub fn cell_docker_host(cell: &str) -> String {
     format!("unix:///var/run/cells/{cell}/docker.sock")
-}
-
-/// Path of a `files` entry's msb mount.
-pub fn file_mount(i: usize) -> String {
-    format!("{FILES}/{i}")
 }
 
 pub fn git_mount(i: usize) -> String {
@@ -174,15 +166,13 @@ pub fn git_helper(i: usize, host: &str) -> String {
 pub struct BootInput<'a> {
     pub config: &'a Config,
     pub home: &'a Path,
-    /// For each `files` entry: whether its host side is a dir.
-    pub files_are_dirs: Vec<bool>,
     /// For each `git` entry: whether its token file is there (and mounted).
     pub git_present: Vec<bool>,
     pub identity: Option<(String, String)>,
 }
 
 /// Runs as root at every boot, after BOOTSTRAP: binds the data disk's
-/// dirs and the read-only files, writes git's config, starts the channel
+/// dirs, writes git's config, starts the channel
 /// shims, brings up the cells (bento-cell boot: NAT, the
 /// resolver, the proxy, every cell with a record), and returns once each
 /// answers.
@@ -202,25 +192,9 @@ mkdir -p {DATA}/workspace {DATA}/home
 bindto() {{ mkdir -p "$2"; ismnt "$2" || mount --bind "$1" "$2"; }}
 bindto {DATA}/workspace {WORKSPACE}
 bindto {DATA}/home {home}
-rofile() {{
-  if [ "$3" = dir ]; then mkdir -p "$2"; else mkdir -p "$(dirname "$2")"; [ -e "$2" ] || : > "$2"; fi
-  ismnt "$2" || {{ mount --bind "$1" "$2" && mount -o remount,bind,ro "$2"; }} || fail "can't mount $2"
-}}
 "#,
         home = q(&home),
     ));
-    for (i, entry) in c.files.iter().enumerate() {
-        let kind = if input.files_are_dirs.get(i).copied().unwrap_or(false) {
-            "dir"
-        } else {
-            "file"
-        };
-        s.push_str(&format!(
-            "rofile {} {} {kind}\n",
-            file_mount(i),
-            q(&entry.guest)
-        ));
-    }
     let identity = input
         .identity
         .as_ref()
@@ -433,9 +407,8 @@ exit 0"#;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{self, Entry};
+    use crate::config;
     use std::ffi::OsStr;
-    use std::path::PathBuf;
 
     fn cfg() -> Config {
         let inst = crate::instance::Instance::resolve(None, Some(OsStr::new("/home/u"))).unwrap();
@@ -516,20 +489,14 @@ git: {github.com: /t1, gitlab.com: /t2}
 
     #[test]
     fn boot_script_quotes_paths_and_starts_everything() {
-        let mut c = cfg();
-        c.files.push(Entry {
-            guest: "/home/u/it's $(x)".into(),
-            host: PathBuf::from("/h"),
-            if_missing: false,
-        });
+        let c = cfg();
         let s = boot_script(&BootInput {
             config: &c,
-            home: Path::new("/home/u"),
-            files_are_dirs: vec![true],
+            home: Path::new("/home/u/it's $(x)"),
             git_present: vec![true; 2],
             identity: Some(("n".into(), "e".into())),
         });
-        assert!(s.contains("rofile /bento/files/0 '/home/u/it'\\''s $(x)' dir\n"));
+        assert!(s.contains("bindto /bento/data/home '/home/u/it'\\''s $(x)'\n"));
         assert!(s.contains("VSOCK-CONNECT:2:6000,")); // stew, first by name
         assert!(s.contains("UNIX-LISTEN:/run/bento/stew.sock,fork,mode=666"));
         assert!(s.contains("UNIX-LISTEN:/run/bento/wok.sock"));
@@ -541,11 +508,10 @@ git: {github.com: /t1, gitlab.com: /t2}
             .find("mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run")
             .unwrap();
         assert!(run < s.find("bento-cell boot >").unwrap());
-        // binds happen before files (which may lie in HOME) and before services
-        let home = s.find("bindto /bento/data/home '/home/u'").unwrap();
-        let files = s.find("rofile /bento/files/0").unwrap();
+        // binds happen before services
+        let home = s.find("bindto /bento/data/home").unwrap();
         let shim = s.find("setsid -f socat").unwrap();
-        assert!(home < files && files < shim);
+        assert!(home < shim);
         // the whole script is valid sh
         let out = std::process::Command::new("sh")
             .args(["-n", "-c", &s])

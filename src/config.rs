@@ -25,7 +25,6 @@ pub struct Config {
     pub channels: Vec<Channel>,
     /// In config order: earlier tools come first on PATH.
     pub tools: Vec<(String, String)>,
-    pub files: Vec<Entry>,
     pub copy: Vec<Entry>,
     pub env: Vec<(String, String)>,
     pub env_files: Vec<(String, PathBuf)>,
@@ -52,14 +51,14 @@ pub struct Channel {
     pub socket: PathBuf,
 }
 
-/// A `files` or `copy` entry: a guest path (absolute, `~` expanded to the
-/// host's HOME) and a host path.
+/// A `copy` entry: a guest path (absolute, `~` expanded to the host's HOME)
+/// and a host path, copied in at each boot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub guest: String,
     pub host: PathBuf,
-    /// `copy` only: copied when the guest path is missing, never replaced (a
-    /// file the box's programs keep their state in).
+    /// Copied when the guest path is missing, never replaced (a file the
+    /// box's programs keep their state in).
     pub if_missing: bool,
 }
 
@@ -73,7 +72,6 @@ impl Default for Config {
             disk_gib: DEFAULT_DISK_GIB,
             channels: vec![],
             tools: vec![],
-            files: vec![],
             copy: vec![],
             env: vec![],
             env_files: vec![],
@@ -140,8 +138,6 @@ struct File {
     #[serde(default)]
     tools: Pairs<String>,
     #[serde(default)]
-    files: Vec<FileEntry>,
-    #[serde(default)]
     copy: Vec<FileCopy>,
     #[serde(default)]
     env: Pairs<String>,
@@ -162,13 +158,6 @@ struct FileInstance {
 #[serde(deny_unknown_fields)]
 struct FileChannel {
     socket: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileEntry {
-    guest: String,
-    host: String,
 }
 
 #[derive(Deserialize)]
@@ -272,20 +261,19 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
         check_flake_ref(&name, &flake)?;
         config.tools.push((name, flake));
     }
-    for (i, e) in file.files.into_iter().enumerate() {
-        config.files.push(entry(
-            &format!("files[{i}]"),
-            &e.guest,
-            &e.host,
-            false,
-            home,
-        )?);
-    }
     for (i, e) in file.copy.into_iter().enumerate() {
-        let what = format!("copy[{i}]");
-        config
-            .copy
-            .push(entry(&what, &e.guest, &e.host, e.if_missing, home)?);
+        let guest = expand(&format!("copy[{i}].guest"), &e.guest, home)?;
+        check_guest_path(&format!("copy[{i}].guest"), &guest, home)?;
+        let guest = guest
+            .to_str()
+            .ok_or_else(|| anyhow!("copy[{i}].guest: not UTF-8"))?
+            .to_string();
+        let host = expand(&format!("copy[{i}].host"), &e.host, home)?;
+        config.copy.push(Entry {
+            guest,
+            host,
+            if_missing: e.if_missing,
+        });
     }
     for (name, value) in file.env.0 {
         check_env_name("env", &name)?;
@@ -375,22 +363,6 @@ pub fn check_flake_ref(name: &str, flake: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `files` or `copy` entry, its paths expanded and checked.
-fn entry(what: &str, guest: &str, host: &str, if_missing: bool, home: &Path) -> Result<Entry> {
-    let guest_path = expand(&format!("{what}.guest"), guest, home)?;
-    check_guest_path(&format!("{what}.guest"), &guest_path, home)?;
-    let guest = guest_path
-        .to_str()
-        .ok_or_else(|| anyhow!("{what}.guest: not UTF-8"))?
-        .to_string();
-    let host = expand(&format!("{what}.host"), host, home)?;
-    Ok(Entry {
-        guest,
-        host,
-        if_missing,
-    })
-}
-
 /// Guest paths bento itself owns or that would hide the data disk.
 fn check_guest_path(what: &str, guest: &Path, home: &Path) -> Result<()> {
     for exact in [Path::new("/"), Path::new("/workspace"), home] {
@@ -418,17 +390,14 @@ fn check_guest_path(what: &str, guest: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One copy inside another would depend on their order.
 fn check_overlaps(config: &Config) -> Result<()> {
-    let all: Vec<&Entry> = config.files.iter().chain(&config.copy).collect();
+    let all = &config.copy;
     for (i, a) in all.iter().enumerate() {
         for b in &all[i + 1..] {
             let (pa, pb) = (Path::new(&a.guest), Path::new(&b.guest));
             if pa.starts_with(pb) || pb.starts_with(pa) {
-                bail!(
-                    "files/copy: guest paths '{}' and '{}' overlap",
-                    a.guest,
-                    b.guest
-                );
+                bail!("copy: guest paths '{}' and '{}' overlap", a.guest, b.guest);
             }
         }
     }
@@ -493,11 +462,9 @@ channels:
 tools:
   claude: github:o/r/abc#claude-code
   hc: github:o/hc/def#hc
-files:
-  - {guest: ~/.claude/skills, host: ~/.local/share/stew/skills}
-  - {guest: ~/.config/nvim, host: ~/.config/nvim}
 copy:
   - {guest: ~/.claude/.claude.json, host: /nix/store/x-claude.json, if_missing: true}
+  - {guest: ~/.config/nvim, host: ~/.config/nvim}
 env:
   STEW_HUB: unix:/run/bento/stew.sock
   N: 3
@@ -519,12 +486,9 @@ git:
             Path::new("/home/u/.local/share/wok/wok.sock")
         );
         assert_eq!(c.tools[0].0, "claude");
-        assert_eq!(c.files[0].guest, "/home/u/.claude/skills");
-        assert!(c.copy[0].if_missing && !c.files[0].if_missing);
-        assert_eq!(
-            c.files[0].host,
-            Path::new("/home/u/.local/share/stew/skills")
-        );
+        assert_eq!(c.copy[1].guest, "/home/u/.config/nvim");
+        assert!(c.copy[0].if_missing && !c.copy[1].if_missing);
+        assert_eq!(c.copy[1].host, Path::new("/home/u/.config/nvim"));
         assert!(c.env.contains(&("N".into(), "3".into())));
         assert_eq!(c.git[1].0, "gitlab.example.com:8443");
         assert_eq!(c.channel_ports()[1].1, CHANNEL_PORT_BASE + 1);
@@ -559,9 +523,11 @@ git:
                 "channels.a: unknown field `mode`",
             ),
             (
-                "files: [{guest: /a, host: /b, ro: true}]",
-                "files[0]: unknown field `ro`",
+                "copy: [{guest: /a, host: /b, ro: true}]",
+                "copy[0]: unknown field `ro`",
             ),
+            // `files` went: copy does its job
+            ("files: [{guest: /a, host: /b}]", "unknown field `files`"),
             ("env: {A: x, A: y}", "env: duplicate key `A`"),
             // a constant now (guest::PROXY_PORT)
             ("proxy: {port: 7080}", "unknown field `proxy`"),
@@ -598,29 +564,22 @@ git:
             ("env: {A: x}\nenv_files: {A: /x}", "both"),
             ("git: {'a/b': /x}", "not a host"),
             ("git: {'a:0': /x}", "not a host"),
-            ("files: [{guest: ../x, host: /x}]", "absolute"),
-            ("files: [{guest: /a/../b, host: /x}]", ".."),
-            ("files: [{guest: /a}]", "host"),
-            (
-                "files: [{guest: /a, host: /x, if_missing: true}]",
-                "files[0]: unknown field `if_missing`",
-            ),
+            ("copy: [{guest: ../x, host: /x}]", "absolute"),
+            ("copy: [{guest: /a/../b, host: /x}]", ".."),
+            ("copy: [{guest: /a}]", "host"),
             (
                 "copy: [{guest: /a, host: /x, if_missing: 1}]",
                 "copy[0].if_missing: invalid type",
             ),
             (
-                "files: {guest: /a}",
-                "files: invalid type: map, expected a sequence",
+                "copy: {guest: /a}",
+                "copy: invalid type: map, expected a sequence",
             ),
-            ("files: [{guest: /nix/x, host: /x}]", "bento's"),
-            ("files: [{guest: /bento/data/home, host: /x}]", "bento's"),
-            (
-                "files: [{guest: /run/bento/stew.sock, host: /x}]",
-                "bento's",
-            ),
-            ("files: [{guest: /workspace, host: /x}]", "data disk"),
-            ("files: [{guest: '~', host: /x}]", "data disk"),
+            ("copy: [{guest: /nix/x, host: /x}]", "bento's"),
+            ("copy: [{guest: /bento/data/home, host: /x}]", "bento's"),
+            ("copy: [{guest: /run/bento/stew.sock, host: /x}]", "bento's"),
+            ("copy: [{guest: /workspace, host: /x}]", "data disk"),
+            ("copy: [{guest: '~', host: /x}]", "data disk"),
             ("copy: [{guest: /, host: /x}]", "data disk"),
             ("[1, 2]", "expected a mapping"),
             (": :", "while parsing"),
@@ -633,15 +592,15 @@ git:
     #[test]
     fn overlapping_guest_paths_fail() {
         for text in [
-            "files: [{guest: /a, host: /x}, {guest: /a, host: /y}]",
-            "files: [{guest: /a, host: /x}, {guest: /a/b, host: /y}]",
-            "files: [{guest: /a/b/, host: /x}]\ncopy: [{guest: /a, host: /y}]",
-            "files: [{guest: '~/.a', host: /x}]\ncopy: [{guest: /home/u/.a/b, host: /y}]",
+            "copy: [{guest: /a, host: /x}, {guest: /a, host: /y}]",
+            "copy: [{guest: /a, host: /x}, {guest: /a/b, host: /y}]",
+            "copy: [{guest: /a/b/, host: /x}, {guest: /a, host: /y}]",
+            "copy: [{guest: '~/.a', host: /x}, {guest: /home/u/.a/b, host: /y}]",
         ] {
             assert!(err(text).contains("overlap"), "{text}");
         }
         // siblings and prefixes that aren't path prefixes are fine
-        ok("files: [{guest: /a, host: /x}, {guest: /ab, host: /y}, {guest: /b/a, host: /z}]");
+        ok("copy: [{guest: /a, host: /x}, {guest: /ab, host: /y}, {guest: /b/a, host: /z}]");
     }
 
     #[test]

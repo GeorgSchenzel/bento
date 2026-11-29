@@ -164,13 +164,14 @@ Every exec reads the config: `env` and `env_files` (and the tools' PATH)
 apply at the next exec, also in a running box. The rest applies at a box's
 next boot, so `bento restart` applies it (bento doesn't track whether the
 config changed): `tools` and `copy` at each boot; a boot after what msb sets
-up changed (the image, `files`, `git`, `channels`) recreates the box, which
+up changed (the image, `git`, `channels`) recreates the box, which
 resets its rootfs (its data disk and store stay).
 
 The commands that may boot read the config, and fail on an unknown key
 (125); the others (`stop`, `rm`, `ls`, `cell ls`, `cell stop`, `cell ports`)
 don't read it. Keys of earlier versions are unknown keys now: delete `proxy`
-(the proxy's port is 7080).
+(the proxy's port is 7080); turn `files` entries into `copy` entries (the
+same `{guest, host}`, copied at each boot instead of mounted read-only).
 
 ## Development
 

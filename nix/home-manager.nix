@@ -216,13 +216,12 @@ in
       (lib.mkIf claude.enable {
         programs.bento.settings = {
           tools.claude = claude.tool;
-          files = [
+          copy = [
+            # bento's settings: copied again at each boot
             {
               guest = "/etc/claude-code/managed-settings.json";
               host = "${claudeManaged}";
             }
-          ];
-          copy = [
             {
               guest = "~/.claude/.claude.json";
               host = "${claudeState}";
@@ -247,7 +246,7 @@ in
       (lib.mkIf opencode.enable {
         programs.bento.settings = {
           tools.opencode = opencode.tool;
-          files = [
+          copy = [
             {
               guest = "/etc/opencode-bento/opencode.json";
               host = "${opencodeBox}";
