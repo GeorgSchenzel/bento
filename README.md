@@ -197,3 +197,7 @@ with the package's msb runtime), which takes seconds after a change;
 The SDK is used without its `download-binaries` feature: a build never
 installs a runtime into `~/.microsandbox`. The runtime comes from the nix
 package (`MSB_PATH`, `MSB_LIBKRUNFW_PATH`).
+
+The nix package builds the dependencies in a derivation of their own (crane):
+it is built again when `Cargo.lock` or the dependency list changes, and a
+change to bento's source compiles bento only.

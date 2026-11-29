@@ -2,7 +2,7 @@
 {
   lib,
   stdenv,
-  rustPlatform,
+  craneLib,
   fetchurl,
   makeWrapper,
   autoPatchelfHook,
@@ -51,48 +51,58 @@ let
       cp libkrunfw* $out/lib/
     '';
   };
+
+  # The dependencies are a derivation of their own (crane): it is built from
+  # Cargo.toml's dependency list and Cargo.lock alone, so a change to bento's
+  # source compiles bento only.
+  common = {
+    # guest.rs embeds the tools flake and its files (bento-run.c, the cell
+    # scripts)
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../Cargo.toml
+        ../Cargo.lock
+        ../src
+        ../tools
+      ];
+    };
+    strictDeps = true;
+
+    # the unit tests need no VM; the VM tests are `just e2e`
+    doCheck = false;
+
+    # never let a build script touch a real msb home. The same path in both
+    # derivations: the SDK's build script runs again when MSB_HOME changes,
+    # and the SDK would be compiled a second time.
+    preBuild = ''
+      export MSB_HOME=$NIX_BUILD_TOP/msb-home
+      mkdir -p $MSB_HOME
+    '';
+  };
 in
-rustPlatform.buildRustPackage {
-  pname = "bento";
-  version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
+craneLib.buildPackage (
+  common
+  // {
+    # no `cargo check` before the build: nothing here uses its artifacts
+    cargoArtifacts = craneLib.buildDepsOnly (common // { cargoCheckCommand = "true"; });
 
-  # guest.rs embeds the tools flake and its files (bento-run.c, the cell
-  # scripts)
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../src
-      ../tools
-    ];
-  };
+    nativeBuildInputs = [ makeWrapper ];
 
-  cargoLock.lockFile = ../Cargo.lock;
+    # git: the host's identity for the boxes' git config
+    postInstall = ''
+      wrapProgram $out/bin/bento \
+        --prefix PATH : ${lib.makeBinPath [ git ]} \
+        --set-default MSB_PATH ${runtime}/bin/msb \
+        --set-default MSB_LIBKRUNFW_PATH ${runtime}/lib/libkrunfw.so.${libkrunfwVersion}
+    '';
 
-  # the unit tests need no VM; the VM tests are `just e2e`
-  doCheck = false;
+    passthru = { inherit runtime; };
 
-  nativeBuildInputs = [ makeWrapper ];
-
-  # never let a build script touch a real msb home
-  preBuild = ''
-    export MSB_HOME=$(mktemp -d)
-  '';
-
-  # git: the host's identity for the boxes' git config
-  postInstall = ''
-    wrapProgram $out/bin/bento \
-      --prefix PATH : ${lib.makeBinPath [ git ]} \
-      --set-default MSB_PATH ${runtime}/bin/msb \
-      --set-default MSB_LIBKRUNFW_PATH ${runtime}/lib/libkrunfw.so.${libkrunfwVersion}
-  '';
-
-  passthru = { inherit runtime; };
-
-  meta = {
-    description = "Local VM sandboxes for agents, on microsandbox";
-    mainProgram = "bento";
-    platforms = lib.attrNames targets;
-  };
-}
+    meta = {
+      description = "Local VM sandboxes for agents, on microsandbox";
+      mainProgram = "bento";
+      platforms = lib.attrNames targets;
+    };
+  }
+)
