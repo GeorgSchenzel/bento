@@ -35,6 +35,14 @@ pub struct Config {
     /// proxy listens on guest::PROXY_PORT whatever it is: a host that sends
     /// another port there does that itself.
     pub url_port: u16,
+    /// `boxes.<name>`, by name: what the config says of a box of that name.
+    pub boxes: Vec<(String, BoxConfig)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxConfig {
+    /// Its address, in place of the next free one: no other box gets it.
+    pub ip: Option<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +90,7 @@ impl Default for Config {
             env_files: vec![],
             git: vec![],
             url_port: guest::PROXY_PORT,
+            boxes: vec![],
         }
     }
 }
@@ -118,6 +127,13 @@ impl Loopback {
         let size = 1u32 << (32 - self.len);
         (1..size - 1).map(move |i| Ipv4Addr::from(base + i))
     }
+
+    /// Whether `ip` is one of `hosts`.
+    pub fn holds(&self, ip: Ipv4Addr) -> bool {
+        let (base, ip) = (u32::from(self.network), u32::from(ip));
+        let size = 1u32 << (32 - self.len);
+        ip > base && ip - base < size - 1
+    }
 }
 
 /// Read and check the config of `instance`. A missing file is the defaults,
@@ -152,6 +168,14 @@ struct File {
     #[serde(default)]
     git: Pairs<String>,
     url_port: Option<u16>,
+    #[serde(default)]
+    boxes: Pairs<FileBox>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBox {
+    ip: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +271,30 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
         }
         config.url_port = p;
     }
+    for (name, b) in file.boxes.0 {
+        names::check_box(&name).map_err(|e| anyhow!("boxes: {e:#}"))?;
+        let ip = match b.ip {
+            None => None,
+            Some(text) => {
+                let range = config.instance.loopback;
+                let ip: Ipv4Addr = text
+                    .parse()
+                    .map_err(|_| anyhow!("boxes.{name}.ip '{text}': not an IPv4 address"))?;
+                if !range.holds(ip) {
+                    bail!(
+                        "boxes.{name}.ip {ip}: not a box address of instance.loopback ({}/{})",
+                        range.network,
+                        range.len
+                    );
+                }
+                if let Some((other, _)) = config.boxes.iter().find(|(_, o)| o.ip == Some(ip)) {
+                    bail!("boxes.{name}.ip {ip}: boxes.{other}.ip too");
+                }
+                Some(ip)
+            }
+        };
+        config.boxes.push((name, BoxConfig { ip }));
+    }
     for (name, ch) in file.channels.0 {
         let ok = !name.is_empty()
             && name.len() <= 32
@@ -313,6 +361,11 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
 }
 
 impl Config {
+    /// The address the config pins box `name` to.
+    pub fn pin(&self, name: &str) -> Option<Ipv4Addr> {
+        self.boxes.iter().find(|(n, _)| n == name)?.1.ip
+    }
+
     /// The vsock port of each channel, in name order.
     pub fn channel_ports(&self) -> Vec<(&Channel, u32)> {
         self.channels
@@ -461,6 +514,9 @@ git:
   github.com: ~/.config/bento/secrets/github
   gitlab.example.com:8443: /etc/tok
 url_port: 80
+boxes:
+  stews: {ip: 127.77.0.10}
+  other: {}
 "#;
 
     #[test]
@@ -482,6 +538,9 @@ url_port: 80
         assert_eq!(c.channel_ports()[1].1, CHANNEL_PORT_BASE + 1);
         assert_eq!(c.url_port, 80);
         assert_eq!(Config::default().url_port, 7080);
+        assert_eq!(c.pin("stews"), Some(Ipv4Addr::new(127, 77, 0, 10)));
+        assert_eq!(c.pin("other"), None);
+        assert_eq!(c.pin("nope"), None);
     }
 
     #[test]
@@ -517,6 +576,10 @@ url_port: 80
                 "copy[0]: unknown field `ro`",
             ),
             ("env: {A: x, A: y}", "env: duplicate key `A`"),
+            (
+                "boxes: {a: {addr: 127.77.0.2}}",
+                "boxes.a: unknown field `addr`",
+            ),
         ] {
             let e = err(text);
             assert!(e.contains(want), "{text}: {e}");
@@ -534,6 +597,18 @@ url_port: 80
             ("disk_gib: -1", "disk_gib"),
             ("url_port: 0", "url_port"),
             ("url_port: 65536", "url_port"),
+            ("boxes: {a: {ip: 127.77.0}}", "not an IPv4 address"),
+            (
+                "boxes: {a: {ip: 127.78.0.2}}",
+                "not a box address of instance.loopback",
+            ),
+            ("boxes: {a: {ip: 127.77.0.0}}", "not a box address"),
+            ("boxes: {a: {ip: 127.77.0.255}}", "not a box address"),
+            (
+                "boxes: {a: {ip: 127.77.0.2}, b: {ip: 127.77.0.2}}",
+                "boxes.a.ip too",
+            ),
+            ("boxes: {A: {ip: 127.77.0.2}}", "boxes:"),
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),
             ("channels: {a: {socket: rel}}", "absolute"),
@@ -593,6 +668,15 @@ url_port: 80
         assert_eq!(hosts[0], Ipv4Addr::new(127, 77, 0, 1));
         assert_eq!(hosts[253], Ipv4Addr::new(127, 77, 0, 254));
         assert_eq!(Loopback::parse("127.78.0.0/30").unwrap().hosts().count(), 2);
+        assert!(l.holds(Ipv4Addr::new(127, 77, 0, 1)) && l.holds(Ipv4Addr::new(127, 77, 0, 254)));
+        for no in [
+            [127, 77, 0, 0],
+            [127, 77, 0, 255],
+            [127, 77, 1, 1],
+            [127, 76, 255, 254],
+        ] {
+            assert!(!l.holds(Ipv4Addr::from(no)), "{no:?}");
+        }
     }
 
     #[test]

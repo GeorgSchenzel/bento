@@ -548,6 +548,16 @@ s_proxy() {
   check "after a restart: the proxy is published again" test "$(curl -sf -m 10 --retry 10 --retry-all-errors --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ 2>/dev/null)" = served-by-two
   check "after a restart: the dockerd of a cell with docker data" has_dockerd two
   check "... a cell that never used docker has none" no_dockerd e2e-stew-k3fq
+  # a pinned address: the box moves to it at its next boot; no other box gets it
+  PIN=$(python3 -c 'import ipaddress, sys; h = list(ipaddress.ip_network(sys.argv[1]).hosts()); print(h[9] if str(h[9]) != sys.argv[2] else h[10])' "$NET" "$IP")
+  write_config && printf 'boxes:\n  p0-a: {ip: %s}\n  p0-pinned: {ip: %s}\n' "$PIN" "$IP" >>"$BH/config.yaml"
+  expect_code "a create whose pin another box holds is refused" 125 bento create p0-pinned
+  check "... naming that box, making nothing" sh -c "grep -q \"box 'p0-a' has that address\" '$H/last.err' && test ! -e '$BH/boxes/p0-pinned'"
+  expect_code "restart with a pin" 0 bento restart p0-a
+  check "... the record has the pin" test "$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['ip'])")" = "$PIN"
+  check "... the proxy is published there" test "$(curl -sf -m 10 --retry 10 --retry-all-errors --resolve 8080.two.stew:$P:$PIN http://8080.two.stew:$P/ 2>/dev/null)" = served-by-two
+  check "... and no more on the old address" sh -c "! curl -s -m 3 --resolve 8080.two.stew:$P:$IP http://8080.two.stew:$P/ >/dev/null"
+  write_config
   expect_code "stop the box" 0 bento stop p0-a
   check "cell ports of a stopped box: empty, without booting it" sh -c "test \"\$('$B' cell ports p0-a one --json)\" = '[]' && '$B' ls --json | grep -q '\"name\":\"p0-a\",\"state\":\"stopped\"'"
   check "cell ls of a stopped box: cell create and cell rm kept its record" test "$("$B" cell ls p0-a)" = "e2e-stew-k3fq  down  /workspace/e2e-stew-k3fq

@@ -129,8 +129,8 @@ pub async fn create(instance: &Instance, name: &str) -> Result<()> {
         if state::load(instance, name)?.is_some() {
             return Err(fail(fail::EXISTS, format!("box '{name}' exists")));
         }
-        let ip = state::pick_ip(&config.instance.loopback, &state::used_ips(instance)?)
-            .ok_or_else(|| fail(fail::OTHER, "no free address left in instance.loopback"))?;
+        let ip = state::new_ip(&config, name, &state::holders(instance)?)
+            .map_err(|e| fail(fail::OTHER, e))?;
         let st = BoxState {
             name: name.to_string(),
             msb_name: names::msb_box(&config.instance.prefix, name),
@@ -174,8 +174,17 @@ fn check_host() -> Result<()> {
 /// stale, and does nothing.
 pub async fn start(instance: &Instance, name: &str) -> Result<()> {
     // a detached sandbox: dropping it leaves it running
-    let (_, st, ..) = ensure_booted(instance, name).await?;
+    let (_, st, config, _lock) = ensure_booted(instance, name).await?;
     warn_dns(&st);
+    if let Some(pin) = config.pin(name).filter(|pin| *pin != st.ip) {
+        // a running box moves at its next boot (readdress)
+        if !state::holders(instance)?.contains_key(&pin) {
+            eprintln!(
+                "bento: warning: box '{name}' has the address {}, the config pins {pin}: `bento restart {name}` moves it",
+                st.ip
+            );
+        }
+    }
     Ok(())
 }
 
@@ -322,6 +331,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     let want = spec_of(&m);
     // the spec its sandbox was made with, written once it was
     let spec_file = instance.box_dir(&st.name).join(state::SPEC);
+    readdress(instance, config, st, &spec_file)?;
     let same = std::fs::read_to_string(&spec_file).is_ok_and(|made| made == want);
     let sb = match handle(&st.msb_name).await? {
         Some(_) if same => Sandbox::start_detached(&st.msb_name)
@@ -350,6 +360,38 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
         return Err(e);
     }
     Ok(sb)
+}
+
+/// A box whose address is not its pin (`boxes.<name>.ip`, set after it was
+/// made) moves to it at its boot: its sandbox is made again, with the new
+/// address published (the data disk stays). While another box holds the
+/// pin, it keeps its address, with a warning.
+fn readdress(
+    instance: &Instance,
+    config: &Config,
+    st: &mut BoxState,
+    spec_file: &Path,
+) -> Result<()> {
+    let Some(pin) = config.pin(&st.name).filter(|pin| *pin != st.ip) else {
+        return Ok(());
+    };
+    let _ilock = Lock::instance(instance)?;
+    if let Some(other) = state::holders(instance)?.get(&pin) {
+        eprintln!(
+            "bento: warning: box '{}': boxes.{}.ip {pin}: box '{other}' has that address; it keeps {}",
+            st.name, st.name, st.ip
+        );
+        return Ok(());
+    }
+    eprintln!(
+        "bento: box '{}': its address moves from {} to {pin} (its pin)",
+        st.name, st.ip
+    );
+    // the spec goes first: a boot that stops between the two still makes
+    // the sandbox again
+    state::remove_file(spec_file)?;
+    st.ip = pin;
+    state::save(instance, st)
 }
 
 async fn create_sandbox(st: &BoxState, m: &Mounts) -> Result<Sandbox> {

@@ -195,6 +195,19 @@ inside it: the box gets what a link points to as a regular file or dir
 dangle in the box). A dangling link or a link loop fails the copy, and so
 the boot, naming the path.
 
+A box's address is the next free one of `instance.loopback`, unless
+`boxes.<name>.ip` pins it (a box of that name; an address of the range, no
+other box gets it): `create` gives the box its pin and is refused while
+another box has it; a box made before moves to it at its next boot (its
+sandbox is made again: the data disk stays). `url_port` (default 7080) is
+the port in the URLs `cell ports` prints (Install).
+
+```yaml
+boxes:
+  stews: {ip: 127.77.0.10}
+url_port: 80
+```
+
 Every exec reads the config: `env` and `env_files` (and the tools' PATH)
 apply at the next exec, also in a running box. The rest applies at a box's
 next boot, so `bento restart` applies it (bento doesn't track whether the

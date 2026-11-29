@@ -2,7 +2,7 @@
 //! (its address, its cells' names, the host's DNS at its last boot), `spec`
 //! (what its sandbox was made with) and `disk.img`, its data disk. The box itself never sees this dir.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Loopback;
+use crate::config::{Config, Loopback};
 use crate::instance::Instance;
 use crate::names;
 use crate::util;
@@ -93,15 +93,37 @@ pub fn pick_ip(range: &Loopback, used: &BTreeSet<Ipv4Addr>) -> Option<Ipv4Addr> 
     range.hosts().find(|ip| !used.contains(ip))
 }
 
-/// Addresses held by this instance's boxes.
-pub fn used_ips(instance: &Instance) -> Result<BTreeSet<Ipv4Addr>> {
-    let mut used = BTreeSet::new();
+/// The address of a new box `name`: its pin (`boxes.<name>.ip`), unless a
+/// box holds it; else the lowest one no box holds and none is pinned to.
+/// `held`: each box's address (holders).
+pub fn new_ip(
+    config: &Config,
+    name: &str,
+    held: &BTreeMap<Ipv4Addr, String>,
+) -> std::result::Result<Ipv4Addr, String> {
+    if let Some(pin) = config.pin(name) {
+        return match held.get(&pin) {
+            Some(other) => Err(format!(
+                "boxes.{name}.ip {pin}: box '{other}' has that address"
+            )),
+            None => Ok(pin),
+        };
+    }
+    let mut used: BTreeSet<Ipv4Addr> = held.keys().copied().collect();
+    used.extend(config.boxes.iter().filter_map(|(_, b)| b.ip));
+    pick_ip(&config.instance.loopback, &used)
+        .ok_or_else(|| "no free address left in instance.loopback".to_string())
+}
+
+/// Each address this instance's boxes hold, with the box's name.
+pub fn holders(instance: &Instance) -> Result<BTreeMap<Ipv4Addr, String>> {
+    let mut held = BTreeMap::new();
     for name in names(instance)? {
         if let Some(s) = load(instance, &name)? {
-            used.insert(s.ip);
+            held.insert(s.ip, name);
         }
     }
-    Ok(used)
+    Ok(held)
 }
 
 /// An flock, held until dropped. One process takes each lock at most once.
@@ -208,9 +230,42 @@ pub mod tests {
         std::fs::create_dir_all(i.boxes_dir().join("Not_A_Box")).unwrap();
         assert_eq!(load(i, "a").unwrap(), Some(a));
         assert_eq!(names(i).unwrap(), ["a", "b"]);
-        let used = used_ips(i).unwrap();
-        let range = Loopback::parse("127.77.0.0/24").unwrap();
-        assert_eq!(pick_ip(&range, &used), Some(Ipv4Addr::new(127, 77, 0, 2)));
+        let held = holders(i).unwrap();
+        assert_eq!(held[&Ipv4Addr::new(127, 77, 0, 3)], "b");
+        let config = Config::default();
+        assert_eq!(
+            new_ip(&config, "c", &held),
+            Ok(Ipv4Addr::new(127, 77, 0, 2))
+        );
+    }
+
+    #[test]
+    fn pinned_addresses() {
+        let ip = |n| Ipv4Addr::new(127, 77, 0, n);
+        let inst = crate::instance::Instance::resolve(None, Some("/h".as_ref())).unwrap();
+        let config = crate::config::parse(
+            Some("boxes: {stews: {ip: 127.77.0.2}, other: {ip: 127.77.0.3}, plain: {}}"),
+            &inst,
+        )
+        .unwrap();
+        let held = BTreeMap::from([(ip(1), "a".to_string())]);
+        // a pinned box gets its pin; the others never get a pin
+        assert_eq!(new_ip(&config, "stews", &held), Ok(ip(2)));
+        assert_eq!(new_ip(&config, "plain", &held), Ok(ip(4)));
+        assert_eq!(new_ip(&config, "c", &BTreeMap::new()), Ok(ip(1)));
+        // a pin another box holds is refused, naming it
+        let held = BTreeMap::from([(ip(2), "a".to_string())]);
+        let e = new_ip(&config, "stews", &held).unwrap_err();
+        assert!(e.contains("box 'a' has that address"), "{e}");
+        // a full range, but for the pins
+        let small = crate::config::parse(
+            Some("instance: {loopback: 127.78.0.0/30}\nboxes: {p: {ip: 127.78.0.2}}"),
+            &inst,
+        )
+        .unwrap();
+        let held = BTreeMap::from([(Ipv4Addr::new(127, 78, 0, 1), "a".to_string())]);
+        assert!(new_ip(&small, "x", &held).is_err());
+        assert_eq!(new_ip(&small, "p", &held), Ok(Ipv4Addr::new(127, 78, 0, 2)));
     }
 
     #[test]
