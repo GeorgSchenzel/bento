@@ -104,7 +104,7 @@ EOF
 # dnsmasq on $DNS: `*.stew` is $DNS itself (the proxy listens on every
 # address of this namespace), the rest goes to msb's gateway (which answers
 # DNS). The box's /etc/resolv.conf points at it: msb writes that file at every boot, and
-# it is what every namespace reads (`nsenter --net` keeps the box's /etc) and
+# it is what every namespace reads (a cell has the box's /etc) and
 # what each cell's dockerd copies into its containers.
 resolver() {
   local gw
