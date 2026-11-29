@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bento-proxy: the box's HTTP proxy to its cells (CELLS.md, Proxy).
+"""bento-proxy: the box's HTTP proxy to its cells.
 
   bento-proxy --port <n>   listen on 0.0.0.0:<n> in the box's own namespace
 

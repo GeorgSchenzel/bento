@@ -26,7 +26,7 @@ use instance::Instance;
 #[command(
     name = "bento",
     about = "Local VM sandboxes for agents: a box with its own disk, cells, an HTTP proxy to them, channels to host sockets, its own nix store",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (contract 2)"),
+    version,
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -378,11 +378,8 @@ async fn exec_cmd(instance: &Instance, name: &str, a: ExecArgs, argv: Vec<String
     if a.tty {
         need_tty("bento exec -t")?;
     }
-    if argv.is_empty() {
-        return Err(fail::usage("no command"));
-    }
     let (sb, config) = boxes::ensure_running(instance, name, a.no_start).await?;
-    let own = guest::own_env(&config, name, &instance.user_home);
+    let own = guest::own_env(&config, &instance.user_home);
     let cmd = exec::Command {
         argv,
         cwd,
@@ -558,9 +555,6 @@ mod tests {
         assert!(p(&["cell", "ls", "b", "--json"]).is_ok());
         assert!(p(&["cell", "ports", "b", "c", "--json"]).is_ok());
         assert!(p(&["cell", "create", "b"]).is_err());
-        let v = p(&["--version"]).unwrap_err();
-        assert_eq!(v.kind(), clap::error::ErrorKind::DisplayVersion);
-        assert!(v.to_string().contains("(contract 2)"));
     }
 
     fn config_with(

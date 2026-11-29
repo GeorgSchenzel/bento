@@ -48,8 +48,8 @@ pub fn cell_dir(cell: &str) -> String {
 }
 
 /// bento's own env, set in every process it starts (the names are
-/// names::RESERVED_ENV, plus BENTO_BOX).
-pub fn own_env(config: &Config, box_name: &str, home: &Path) -> Vec<(String, String)> {
+/// names::RESERVED_ENV).
+pub fn own_env(config: &Config, home: &Path) -> Vec<(String, String)> {
     let mut path = vec![format!("{TOOLS}/bin")];
     for (tool, _) in &config.tools {
         path.push(format!("{EXTRA}/{tool}/bin"));
@@ -82,7 +82,6 @@ pub fn own_env(config: &Config, box_name: &str, home: &Path) -> Vec<(String, Str
         // claude allows skipping permissions as root only in a sandbox
         ("IS_SANDBOX".into(), "1".into()),
         ("TERMINFO_DIRS".into(), format!("{TOOLS}/share/terminfo")),
-        ("BENTO_BOX".into(), box_name.into()),
     ]
 }
 
@@ -199,7 +198,7 @@ git: {github.com: /t1, gitlab.com: /t2}
 
     #[test]
     fn path_has_bentos_tools_then_the_configs() {
-        let env = own_env(&cfg(), "b", Path::new("/home/u"));
+        let env = own_env(&cfg(), Path::new("/home/u"));
         let path = &env.iter().find(|(k, _)| k == "PATH").unwrap().1;
         assert!(path.starts_with(&format!("{TOOLS}/bin:{EXTRA}/claude/bin:{EXTRA}/hc/bin:")));
         for (k, _) in &env {

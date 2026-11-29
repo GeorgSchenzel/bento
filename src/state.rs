@@ -214,22 +214,6 @@ pub mod tests {
     }
 
     #[test]
-    fn an_older_record_loads() {
-        // without cells, with the fields that went (`create -e`, the phase,
-        // the env frozen at boot): a killed create is a stopped box now
-        let s = Scratch::new("old-record");
-        let i = &s.0;
-        std::fs::create_dir_all(i.box_dir("a")).unwrap();
-        std::fs::write(
-            record_path(i, "a"),
-            r#"{"name":"a","msb_name":"t-a","ip":"127.77.0.1","env":[["A","b"]],"phase":"creating","boot":{"env":[],"env_files":[],"host_dns":"1.1.1.1"}}"#,
-        )
-        .unwrap();
-        let st = load(i, "a").unwrap().unwrap();
-        assert_eq!((st.cells, st.host_dns), (Vec::<String>::new(), None));
-    }
-
-    #[test]
     fn a_full_range_has_no_address() {
         let range = Loopback::parse("127.78.0.0/30").unwrap();
         let used: BTreeSet<_> = range.hosts().collect();

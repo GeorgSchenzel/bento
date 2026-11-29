@@ -1,5 +1,5 @@
-//! Box lifecycle (contracts.md, Commands): create, start, restart, stop, rm,
-//! ls, and the boot path every booting command goes through.
+//! Box lifecycle: create, start, restart, stop, rm, ls, and the boot path
+//! every booting command goes through.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -440,7 +440,7 @@ async fn bootstrap(config: &Config, sb: &Sandbox) -> Result<()> {
 async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sandbox) -> Result<()> {
     bootstrap(config, sb).await?;
     let home = &instance.user_home;
-    let own = guest::own_env(config, &st.name, home);
+    let own = guest::own_env(config, home);
     let env = guest::merge_env(&[&own, &config.env]);
     let identity = git_identity();
     let identity = identity.as_ref().map(|(n, e)| (n.as_str(), e.as_str()));

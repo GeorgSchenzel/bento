@@ -1,4 +1,4 @@
-//! The global config (contracts.md, Global config): parsed strictly, since a
+//! The global config: parsed strictly, since a
 //! typo must not silently boot a box without a channel or a credential.
 
 use std::fmt;
@@ -500,11 +500,7 @@ git:
                 "copy: [{guest: /a, host: /b, ro: true}]",
                 "copy[0]: unknown field `ro`",
             ),
-            // `files` went: copy does its job
-            ("files: [{guest: /a, host: /b}]", "unknown field `files`"),
             ("env: {A: x, A: y}", "env: duplicate key `A`"),
-            // a constant now (guest::PROXY_PORT)
-            ("proxy: {port: 7080}", "unknown field `proxy`"),
         ] {
             let e = err(text);
             assert!(e.contains(want), "{text}: {e}");

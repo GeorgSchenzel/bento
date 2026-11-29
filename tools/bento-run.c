@@ -1,6 +1,5 @@
 /*
- * bento-run: every `bento exec` runs its command through this (contracts.md,
- * `exec`).
+ * bento-run: every `bento exec` runs its command through this.
  *
  * msb's agent SIGKILLs an exec's process group at once when the caller's
  * connection drops. bento promises SIGHUP first, then SIGKILL after 5 s, so:

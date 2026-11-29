@@ -11,13 +11,3 @@ devenv.local.yaml
 
 # Nix
 result
-
-# pre-commit
-.pre-commit-config.yaml
-
-# local state / cache
-.bash_history
-.cache/
-.config/
-.local/
-.npm/

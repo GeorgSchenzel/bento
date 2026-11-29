@@ -9,10 +9,6 @@ read-write: files go in and out with `bento exec` (`-i -- tar -x …` in,
 `-- tar -c …` out). bento knows nothing of repos or agents; agents are tools and config files (see the
 home-manager presets).
 
-The interface (commands, flags, exit codes, `--json`, the config) is
-`contracts.md` v2 in the stew notes, with cells and the
-proxy in `CELLS.md`; this README is a summary.
-
 Linux (x86_64, aarch64) with KVM. macOS is for later.
 
 ## Commands
@@ -180,9 +176,7 @@ rootfs (its data disk and store stay).
 
 The commands that may boot read the config, and fail on an unknown key
 (125); the others (`stop`, `rm`, `ls`, `cell ls`, `cell stop`, `cell ports`)
-don't read it. Keys of earlier versions are unknown keys now: delete `proxy`
-(the proxy's port is 7080); turn `files` entries into `copy` entries (the
-same `{guest, host}`, copied at each boot instead of mounted read-only).
+don't read it.
 
 ## Development
 

@@ -2,12 +2,12 @@
 
 use crate::fail;
 
-/// `[a-z0-9][a-z0-9-]{0,31}`, and not `t<digits>` (hc's terminal ids).
+/// `[a-z0-9][a-z0-9-]{0,31}`.
 pub fn check_box(name: &str) -> anyhow::Result<()> {
     check_name("box", name)
 }
 
-/// A cell's name: the rules of box names (CELLS.md).
+/// A cell's name: the rules of box names.
 pub fn check_cell(name: &str) -> anyhow::Result<()> {
     check_name("cell", name)
 }
@@ -21,11 +21,6 @@ fn check_name(kind: &str, name: &str) -> anyhow::Result<()> {
     if !ok_chars || !ok_first || name.len() > 32 {
         return Err(fail::usage(format!(
             "bad {kind} name '{name}': lowercase letters, digits and '-', starting with a letter or digit, at most 32"
-        )));
-    }
-    if name.len() > 1 && name.starts_with('t') && name[1..].bytes().all(|b| b.is_ascii_digit()) {
-        return Err(fail::usage(format!(
-            "bad {kind} name '{name}': t<digits> is reserved (hc's terminal ids)"
         )));
     }
     Ok(())
@@ -66,8 +61,7 @@ pub fn is_env_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// bento's own env names (contracts.md, Inside a box): set by bento in every
-/// process it starts, never by the config, `cell create -e` or `exec -e`. Anything
+/// bento's own env names: set by bento in every process it starts, never by the config, `cell create -e` or `exec -e`. Anything
 /// starting with `BENTO_` is bento's too.
 pub const RESERVED_ENV: &[&str] = &[
     "PATH",
@@ -114,6 +108,7 @@ mod tests {
             "t",
             "tx1",
             "t1x",
+            "t1",
             &"a".repeat(32),
         ] {
             assert!(check_box(good).is_ok(), "{good}");
@@ -126,8 +121,6 @@ mod tests {
             "a.b",
             "a/b",
             "../x",
-            "t1",
-            "t0042",
             &"a".repeat(33),
             "ä",
             "a b",

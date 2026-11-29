@@ -1,4 +1,4 @@
-//! bento's exit codes (contracts.md, Exit codes) and the error that carries one.
+//! bento's exit codes and the error that carries one.
 //! Any other error ends a command with 125.
 
 use std::fmt;

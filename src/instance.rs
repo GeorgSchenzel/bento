@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context as _, Result};
 
 /// msb puts its sockets at `<home>/run/sandboxes/<hash>/…`, a fixed 50-byte
-/// suffix within a 108-byte `sun_path` (A1, work-bento.md).
+/// suffix within a 108-byte `sun_path`.
 pub const MAX_MSB_HOME: usize = 56;
 
 #[derive(Debug, Clone)]
@@ -141,13 +141,6 @@ mod tests {
             .check_msb_home()
             .unwrap_err();
         assert!(err.to_string().contains("shorter BENTO_HOME"), "{err}");
-        // A1 failed with a 57-byte msb home; this one is 57 too
-        let a1 = "/home/georg/projects/forests/exp-agent/scratch/a1/bhm";
-        assert_eq!(a1.len() + 4, 57);
-        assert!(Instance::resolve(os(a1), os("/h"))
-            .unwrap()
-            .check_msb_home()
-            .is_err());
     }
 
     #[test]

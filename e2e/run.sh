@@ -238,9 +238,7 @@ fi
 state_is running || { bad "the box doesn't run: no section can"; exit 1; }
 
 s_cli() {
-  check "--version names contract 2" sh -c "'$B' --version | grep -q '(contract 2)'"
   expect_code "a bad name is 120" 120 bento create Bad_Name
-  expect_code "t<digits> is 120" 120 bento create t12
   expect_code "no such box is 121" 121 bento exec p0-none -- true
   expect_code "create of an existing name is 123" 123 bento create p0-a
 }
@@ -294,7 +292,7 @@ s_exec() {
 # copies in.
 s_disk() {
   write_config
-  bx p0-a -- sh -c 'echo w > /workspace/w; echo h > ~/h; mkdir -p ~/.local/state/herdr-core; echo id1 > ~/.local/state/herdr-core/core.json; echo r > /etc/rootfs-marker' >/dev/null 2>&1
+  bx p0-a -- sh -c 'echo w > /workspace/w; echo h > ~/h; echo r > /etc/rootfs-marker' >/dev/null 2>&1
   bx p0-a -- sh -c 'echo copy-edited > /etc/e2e-copy; rm -f /etc/e2e-keep' >/dev/null 2>&1
   expect_code "stop" 0 bento stop p0-a
   expect_code "stop of a stopped box is 0" 0 bento stop p0-a
@@ -302,10 +300,8 @@ s_disk() {
   expect_code "exec --no-start on a stopped box is 122" 122 bx p0-a --no-start -- true
   expect_code "start" 0 bento start p0-a
   check "a missing git token file is a warning" grep -q 'warning: git.missing.e2e.invalid' "$H/last.err"
-  check "after stop/start: workspace, HOME, hc's state" \
-    test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
-h
-id1"
+  check "after stop/start: workspace, HOME" test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h')" = "w
+h"
   check "after stop/start: the rootfs stays" test "$(out_of p0-a -- cat /etc/rootfs-marker)" = r
   check "copy: copied again at boot" test "$(out_of p0-a -- cat /etc/e2e-copy)" = copy-1
   check "copy if_missing: copied in" test "$(out_of p0-a -- cat /etc/e2e-keep)" = keep-1
@@ -326,10 +322,8 @@ id1"
   expect_code "a changed spec (a new channel) recreates" 0 bento restart p0-a
   check "... said so" grep -q "recreating (its spec changed" "$H/last.err"
   check "... and nothing was rebuilt" sh -c "! grep -q building '$H/last.err'"
-  check "after a recreate: workspace, HOME, hc's state" \
-    test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h ~/.local/state/herdr-core/core.json')" = "w
-h
-id1"
+  check "after a recreate: workspace, HOME" test "$(out_of p0-a -- sh -c 'cat /workspace/w ~/h')" = "w
+h"
   expect_code "after a recreate: the rootfs is reset" 1 bx p0-a -- test -e /etc/rootfs-marker
   check "after a recreate: the new spec" bx p0-a -- test -S /run/bento/e2e2.sock
   check "after a recreate: the store stays" sh -c "test -n '$KEEP' && '$B' exec p0-a -- nix path-info '$KEEP' </dev/null >/dev/null 2>&1"

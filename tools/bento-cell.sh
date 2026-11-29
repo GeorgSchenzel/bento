@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bento-cell: a box's cells (CELLS.md). Run as root in the box's own
+# bento-cell: a box's cells. Run as root in the box's own
 # namespaces, by the boot script (`boot`), by bento-run for `exec --cell`
 # (`enter`) and by bento's `cell` commands (the rest).
 #
@@ -50,12 +50,9 @@ die() {
   exit "${2:-1}"
 }
 
-check_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "bad cell name '$1'"; }
+# (bento checked the cell's name: names.rs)
 exists() { [ -f "$CELLS/$1/index" ]; }
-need() {
-  check_name "$1"
-  exists "$1" || die "no cell '$1'" 3
-}
+need() { exists "$1" || die "no cell '$1'" 3; }
 alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
 
 # One lock for every change to the cells; daemons started under it get
@@ -286,7 +283,6 @@ case $cmd in
     [ $# -ge 1 ] || die "usage: bento-cell create <cell> [K=V]…"
     c=$1
     shift
-    check_name "$c"
     lock
     exists "$c" && die "cell '$c' exists" 4
     n=$(next_index)
@@ -315,7 +311,6 @@ case $cmd in
   rm)
     c=${1:-}
     force=${2:-}
-    check_name "$c"
     lock
     if ! exists "$c"; then
       [ "$force" = --force ] || die "no cell '$c'" 3

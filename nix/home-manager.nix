@@ -1,5 +1,5 @@
 # programs.bento on home-manager: the bento CLI, its global config
-# (~/.config/bento/config.yaml, contracts.md) and agent presets. The presets
+# (~/.config/bento/config.yaml) and agent presets. The presets
 # are this module's, not bento's: each expands into plain config keys (the
 # agent as a tool, its settings generated here with permission prompts off, its
 # credentials from secret files at each exec). Nothing of the host's own agent
@@ -64,7 +64,7 @@ in
       type = yaml.type;
       default = { };
       description = ''
-        bento's global config (contracts.md, Global config), written to
+        bento's global config (bento's README, Config), written to
         ~/.config/bento/config.yaml. `env` and `env_files` apply at the next
         exec, the rest at each box's next boot (`bento restart`).
       '';

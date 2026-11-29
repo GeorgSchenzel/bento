@@ -1,4 +1,4 @@
-//! Cells (CELLS.md): light sandboxes inside a box, one per stew, each with
+//! Cells: light sandboxes inside a box, one per stew, each with
 //! its own dir, network namespace and dockerd. bento-cell
 //! (tools/bento-cell.sh) does the work in the box; this is the CLI's side:
 //! running it and its exit codes. The box is the truth about its cells; the
