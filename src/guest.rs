@@ -14,6 +14,10 @@ pub const EXTRA: &str = "/nix/var/nix/gcroots/bento/extra";
 /// The command wrapper every `exec` runs through (tools/bento-run.c).
 pub const RUN: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-run";
 pub const BASH: &str = "/nix/var/nix/gcroots/bento/tools/bin/bash";
+/// The port of the box's HTTP proxy to its cells (bento-cell's PROXY_PORT),
+/// published on the box's loopback address: each box has its own address,
+/// so every box can use the same port.
+pub const PROXY_PORT: u16 = 7080;
 /// How `exec --cell` enters a cell's network namespace (util-linux).
 pub const NSENTER: &str = "/nix/var/nix/gcroots/bento/tools/bin/nsenter";
 /// Cells in the box (tools/bento-cell.sh).
@@ -257,9 +261,8 @@ rofile() {{
     // resolver).
     s.push_str(&format!(
         r#"mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
-{CELL_TOOL} boot {proxy} >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
-"#,
-        proxy = c.proxy.port,
+{CELL_TOOL} boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
+"#
     ));
     for (ch, _) in c.channel_ports() {
         let sock = format!("{CHANNELS}/{}.sock", ch.name);
@@ -537,7 +540,7 @@ git: {github.com: /t1, gitlab.com: /t2}
         let run = s
             .find("mkdir -p /var/run; ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run")
             .unwrap();
-        assert!(run < s.find("bento-cell boot 7080 ").unwrap());
+        assert!(run < s.find("bento-cell boot >").unwrap());
         // binds happen before files (which may lie in HOME) and before services
         let home = s.find("bindto /bento/data/home '/home/u'").unwrap();
         let files = s.find("rofile /bento/files/0").unwrap();

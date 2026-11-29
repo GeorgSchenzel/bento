@@ -357,8 +357,6 @@ struct Mounts {
     files: Vec<(String, PathBuf, bool)>,
     git: Vec<(String, PathBuf)>,
     channels: Vec<(PathBuf, u32)>,
-    /// The proxy's port, published on the box's address.
-    proxy_port: u16,
 }
 
 fn mounts(config: &Config, disk: &Path) -> Result<Mounts> {
@@ -401,14 +399,17 @@ fn mounts(config: &Config, disk: &Path) -> Result<Mounts> {
         files,
         git,
         channels,
-        proxy_port: config.proxy.port,
     })
 }
 
 fn spec_of(m: &Mounts) -> String {
     let desc = format!(
         "{BOX_SPEC_VERSION}|{CPUS}|{MEMORY_MIB}|{:?}|{:?}|{:?}|{:?}|{}",
-        m.disk, m.files, m.git, m.channels, m.proxy_port
+        m.disk,
+        m.files,
+        m.git,
+        m.channels,
+        guest::PROXY_PORT
     );
     util::fingerprint(&[IMAGE, &desc])
 }
@@ -418,7 +419,7 @@ fn check_port(ip: Ipv4Addr, port: u16) -> Result<()> {
     TcpListener::bind((ip, port)).map(drop).map_err(|e| {
         fail(
             fail::OTHER,
-            format!("host port {ip}:{port} (proxy.port) is busy: {e}; the box publishes its proxy there"),
+            format!("host port {ip}:{port} is busy: {e}; the box publishes its proxy there"),
         )
     })
 }
@@ -431,7 +432,7 @@ async fn boot(instance: &Instance, config: &Config, st: &mut BoxState) -> Result
     ensure_disk(&disk, config.disk_gib)?;
     let m = mounts(config, &disk)?;
     let want = spec_of(&m);
-    check_port(st.ip, config.proxy.port)?;
+    check_port(st.ip, guest::PROXY_PORT)?;
     let existing = handle(&st.msb_name).await?;
     let label = match &existing {
         Some(h) => Some(
@@ -493,7 +494,7 @@ async fn create_sandbox(st: &BoxState, m: &Mounts, spec: &str) -> Result<Sandbox
     }
     // the proxy (bento-proxy), on the box's own address: the host alone
     // reaches it
-    b = b.port_bind(IpAddr::V4(st.ip), m.proxy_port, m.proxy_port);
+    b = b.port_bind(IpAddr::V4(st.ip), guest::PROXY_PORT, guest::PROXY_PORT);
     b.create_detached()
         .await
         .with_context(|| format!("creating the sandbox of box '{}'", st.name))
@@ -606,8 +607,8 @@ async fn copy_in(
 ) -> Result<()> {
     let dir = crate::copy::parent_of(guest_path);
     let name = crate::copy::base_name(guest_path);
-    let items = crate::copy::tree(host, &name)
-        .map_err(|e| fail(fail::OTHER, format!("copy: {e:#}")))?;
+    let items =
+        crate::copy::tree(host, &name).map_err(|e| fail(fail::OTHER, format!("copy: {e:#}")))?;
     exec::script_with_input(sb, guest::COPY_IN, &[&dir, &name], env, move |w| {
         crate::copy::write_archive(&items, w)
     })
@@ -834,7 +835,7 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         let err = check_port(ip, port).unwrap_err();
         assert_eq!(fail::code_of(&err), fail::OTHER);
-        assert!(format!("{err:#}").contains("proxy.port"));
+        assert!(format!("{err:#}").contains("publishes its proxy"));
         drop(taken);
         // a child another test forks holds a copy of the socket until its
         // exec closes it (close-on-exec): wait that out
@@ -910,11 +911,6 @@ mod tests {
         let c2 = config::parse(Some("channels: {wok: {socket: /w}}"), &inst).unwrap();
         let m2 = mounts(&c2, Path::new("/d.img")).unwrap();
         assert_ne!(spec_of(&m), spec_of(&m2));
-        // and with the proxy's port (published at create)
-        let c3 = config::parse(Some("proxy: {port: 7081}"), &inst).unwrap();
-        let m3 = mounts(&c3, Path::new("/d.img")).unwrap();
-        let m3b = mounts(&config::Config::default(), Path::new("/d.img")).unwrap();
-        assert_ne!(spec_of(&m3), spec_of(&m3b));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -44,7 +44,7 @@ box is not running: a cell has no stopped state of its own. `--json`:
 `[{"name","dir","state"}]`. `cell ports` lists what listens in the cell's
 network namespace right now (IPv4 and IPv6 merged, each port once, sorted;
 a container's published port too): `--json`
-`[{"port":8080,"url":"http://8080.<cell>.stew:<proxy port>/"}]`.
+`[{"port":8080,"url":"http://8080.<cell>.stew:7080/"}]`.
 
 Exit codes: 120 usage, 121 no such box or cell, 122 not running with
 `--no-start`, 123 name exists, 125 any other bento failure; `exec` passes the command's
@@ -73,7 +73,7 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   to `/workspace` and HOME (the host's HOME path). It survives stop/start and
   recreates; `rm` deletes it. The rootfs is reset when a box is recreated: at
   a boot after what msb sets up changed (the image, `files`, `git`,
-  `channels`, `proxy.port`); the rest of the config (`env`, `env_files`,
+  `channels`); the rest of the config (`env`, `env_files`,
   `tools`, `copy`) applies at each boot or exec. Its size is fixed at the first create (`disk_gib`,
   64 by default).
 - **Network**: a box reaches the internet and msb's DNS, never the host's own
@@ -96,9 +96,9 @@ code through (126/127 not executable/found, 128+n killed by signal n).
   that has docker data (its containers with a restart policy come back);
   docker data and images stay on the disk. Before a box stops, each cell's
   dockerd stops its containers.
-- **Proxy** (`tools/bento-proxy.py`): one port (`proxy.port`, default 7080),
-  published at boot on the box's loopback address; nothing else of a box is
-  published. `http://<port>.<cell>.stew:<proxy port>/` reaches
+- **Proxy** (`tools/bento-proxy.py`): one port, 7080 in every box,
+  published at boot on the box's own loopback address; nothing else of a box is
+  published. `http://<port>.<cell>.stew:7080/` reaches
   `127.0.0.1:<port>` in the cell's namespace (loopback-only dev servers
   too), websockets included; `<cell>` is the cell's whole name. Unknown
   names are a 404, a port nobody listens on a 502. In the box `*.stew` resolves to the
@@ -164,7 +164,8 @@ A running box keeps what its boot applied: `bento restart` applies a changed
 config (bento doesn't track whether it changed).
 
 Unknown keys fail commands that may boot (125); the others read the config
-only when they need it, and then warn.
+only when they need it, and then warn. Keys of earlier versions are unknown
+keys now: delete `proxy` (the proxy's port is 7080).
 
 ## Development
 

@@ -3,7 +3,7 @@
 # namespaces, by the boot script (`boot`) and by bento's `cell` commands and
 # `exec --cell` (the rest).
 #
-#   bento-cell boot <proxy port>      at every boot: NAT, the resolver, the proxy, every cell with a record,
+#   bento-cell boot                   at every boot: NAT, the resolver, the proxy, every cell with a record,
 #                                     the docker of each that has docker data
 #   bento-cell create <cell> [K=V]…   a new cell and its env; 4 if it exists
 #   bento-cell up <cell>              (re)make its namespace, veth and docker socket
@@ -34,6 +34,9 @@ WS=/workspace
 # every cell reaches through its default route; outside 172.16/12 (msb's
 # guest and gateway)
 DNS=10.199.0.1
+# the proxy's port (guest::PROXY_PORT, which bento publishes on the box's
+# address)
+PROXY_PORT=7080
 
 die() {
   echo "bento-cell: $1" >&2
@@ -124,20 +127,18 @@ EOF
   printf 'nameserver %s\n' "$DNS" >/etc/resolv.conf
 }
 
-# bento-proxy on $1, in this namespace, on every address: the host reaches it
-# through msb's published port, cells and containers through $DNS. Its port
-# is kept for `ports`' URLs.
+# bento-proxy, in this namespace, on every address: the host reaches it
+# through msb's published port, cells and containers through $DNS.
 proxy() {
   local i
-  echo "$1" >"$RUN/proxy.port"
   alive "$RUN/proxy.pid" && return 0
-  setsid bento-proxy --port "$1" </dev/null >>"$RUN/proxy.log" 2>&1 9>&- &
+  setsid bento-proxy --port $PROXY_PORT </dev/null >>"$RUN/proxy.log" 2>&1 9>&- &
   echo $! >"$RUN/proxy.pid"
   for ((i = 0; i < 100; i++)); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+    (exec 3<>"/dev/tcp/127.0.0.1/$PROXY_PORT") 2>/dev/null && return 0
     sleep 0.05
   done
-  die "the proxy doesn't listen on $1 (see $RUN/proxy.log)"
+  die "the proxy doesn't listen on $PROXY_PORT (see $RUN/proxy.log)"
 }
 
 # bento-dockerd: listens on every cell's docker socket. Started with SIGHUP
@@ -267,11 +268,10 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
   boot)
-    [[ ${1:-} =~ ^[0-9]+$ ]] || die "usage: bento-cell boot <proxy port>"
     mkdir -p "$RUN" "$CELLS"
     nat
     resolver
-    proxy "$1"
+    proxy
     activator
     # a cell that doesn't come up doesn't fail the boot: its next exec tries
     # again and says why
@@ -348,9 +348,8 @@ case $cmd in
     # the URL is the proxy's name for it
     need "${1:-}"
     [ -e "$NETNS/$1" ] || exit 0
-    p=$(cat "$RUN/proxy.port")
     nsenter --net="$NETNS/$1" ss -ltnH | sed -nE 's/^\S+\s+\S+\s+\S+\s+\S*:([0-9]+)\s.*/\1/p' | sort -nu |
-      while read -r port; do echo "$port http://$port.$1.stew:$p/"; done
+      while read -r port; do echo "$port http://$port.$1.stew:$PROXY_PORT/"; done
     ;;
   *)
     die "usage: bento-cell boot|create|up|env|stop|rm|ls|ports …"

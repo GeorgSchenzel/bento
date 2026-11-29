@@ -16,13 +16,11 @@ use crate::names;
 pub const DEFAULT_PREFIX: &str = "bento-";
 pub const DEFAULT_LOOPBACK: &str = "127.77.0.0/24";
 pub const DEFAULT_DISK_GIB: u64 = 64;
-pub const DEFAULT_PROXY_PORT: u16 = 7080;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub instance: InstanceConfig,
     pub disk_gib: u64,
-    pub proxy: ProxyConfig,
     /// Sorted by name (their vsock ports follow that order).
     pub channels: Vec<Channel>,
     /// In config order: earlier tools come first on PATH.
@@ -39,13 +37,6 @@ pub struct Config {
 pub struct InstanceConfig {
     pub prefix: String,
     pub loopback: Loopback,
-}
-
-/// The box's HTTP proxy to its cells (CELLS.md, Proxy): one port, published
-/// at boot on the box's loopback address.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProxyConfig {
-    pub port: u16,
 }
 
 /// An IPv4 range inside 127.0.0.0/8, one address per box.
@@ -80,9 +71,6 @@ impl Default for Config {
                 loopback: Loopback::parse(DEFAULT_LOOPBACK).expect("default loopback"),
             },
             disk_gib: DEFAULT_DISK_GIB,
-            proxy: ProxyConfig {
-                port: DEFAULT_PROXY_PORT,
-            },
             channels: vec![],
             tools: vec![],
             files: vec![],
@@ -147,7 +135,6 @@ pub fn load(instance: &Instance) -> Result<Config> {
 struct File {
     instance: Option<FileInstance>,
     disk_gib: Option<u64>,
-    proxy: Option<FileProxy>,
     #[serde(default)]
     channels: Pairs<FileChannel>,
     #[serde(default)]
@@ -169,12 +156,6 @@ struct File {
 struct FileInstance {
     prefix: Option<String>,
     loopback: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileProxy {
-    port: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -263,12 +244,6 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
             bail!("disk_gib: expected a whole number of GiB, 1 to 16384");
         }
         config.disk_gib = n;
-    }
-    if let Some(port) = file.proxy.and_then(|p| p.port) {
-        config.proxy.port = u16::try_from(port)
-            .ok()
-            .filter(|n| *n >= 1024)
-            .ok_or_else(|| anyhow!("proxy.port: expected a port, 1024 to 65535"))?;
     }
     for (name, ch) in file.channels.0 {
         let ok = !name.is_empty()
@@ -512,7 +487,6 @@ instance:
   prefix: bento-
   loopback: 127.77.0.0/24
 disk_gib: 64
-proxy: {port: 7081}
 channels:
   wok:  {socket: ~/.local/share/wok/wok.sock}
   stew: {socket: /run/user/1000/stew.sock}
@@ -538,8 +512,6 @@ git:
     fn contract_example_parses() {
         let c = ok(FULL);
         assert_eq!(c.instance.prefix, "bento-");
-        assert_eq!(c.proxy.port, 7081);
-        assert_eq!(ok("").proxy.port, DEFAULT_PROXY_PORT);
         // sorted by name, ~ expanded
         assert_eq!(c.channels[0].name, "stew");
         assert_eq!(
@@ -591,6 +563,8 @@ git:
                 "files[0]: unknown field `ro`",
             ),
             ("env: {A: x, A: y}", "env: duplicate key `A`"),
+            // a constant now (guest::PROXY_PORT)
+            ("proxy: {port: 7080}", "unknown field `proxy`"),
         ] {
             let e = err(text);
             assert!(e.contains(want), "{text}: {e}");
@@ -605,9 +579,6 @@ git:
             ("instance: {loopback: 127.77.0.0/31}", "8 to 30"),
             ("instance: {prefix: Bad}", "prefix"),
             ("disk_gib: 0", "disk_gib"),
-            ("proxy: {port: 80}", "proxy.port"),
-            ("proxy: {port: x}", "proxy.port"),
-            ("proxy: {bind: 0.0.0.0}", "proxy: unknown field `bind`"),
             ("disk_gib: -1", "disk_gib"),
             ("channels: {a: {}}", "socket"),
             ("channels: {A: {socket: /s}}", "bad name"),

@@ -472,7 +472,7 @@ check "... empty" test "$(cell_out p0-a one -- sh -c 'ls -A | wc -l')" = 0
 
 section "proxy"
 IP=$(python3 -c "import json; print(json.load(open('$BH/boxes/p0-a/box.json'))['ip'])")
-P=7080 # the default proxy.port
+P=7080 # the proxy's port, a constant
 expect_code "cell create e2e-stew-k3fq" 0 bento cell create p0-a e2e-stew-k3fq
 for c in one two e2e-stew-k3fq; do
   cx p0-a $c -- sh -c "echo served-by-$c > index.html && setsid -f python3 -m http.server 5173 --bind 127.0.0.1 >/dev/null 2>&1" >/dev/null 2>&1
