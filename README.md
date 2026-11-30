@@ -243,7 +243,11 @@ Google AI Studio (https://aistudio.google.com/app/api-keys), read into
 `GEMINI_API_KEY` at each exec; the box's
 `~/.gemini/antigravity-cli/settings.json` (`modelProvider: gemini`, no
 permission prompts, no alt screen) is copied only when missing, since agy
-rewrites it. It needs antigravity-cli >= 1.5.13: the default `tool` is the one
+rewrites it (what you choose in agy, e.g. its color scheme, stays). The box's `agy`
+is a wrapper (`/usr/local/bin/agy`) that adds the folder it starts in to
+`trustedWorkspaces` first: agy asks to trust every folder not listed there
+exactly (a parent doesn't count, nor does `--dangerously-skip-permissions`), and
+every stew is a new folder. It needs antigravity-cli >= 1.5.13: the default `tool` is the one
 of bento's own nixpkgs when it has that, else of a pinned newer
 nixpkgs-unstable. It is unfree; boxes build tools with
 `NIXPKGS_ALLOW_UNFREE=1`.

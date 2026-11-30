@@ -42,6 +42,8 @@ let
   # paths in the box (bento's guest.rs: TOOLS, EXTRA)
   boxBash = "/nix/var/nix/gcroots/bento/tools/bin/bash";
   realClaude = "/nix/var/nix/gcroots/bento/extra/claude/bin/claude";
+  realAgy = "/nix/var/nix/gcroots/bento/extra/antigravity/bin/agy";
+  boxPython = "/nix/var/nix/gcroots/bento/tools/bin/python3";
 
   # a script for the box: its interpreter is the box's bash (a host store
   # path, as writeShellScript's, isn't there)
@@ -139,6 +141,33 @@ let
     guest = "/usr/local/bin/claude-${n}";
     host = "${claudeAccountWrapper n}";
   }) claude.accounts;
+
+  # `agy`: the folder it starts in trusted first. agy asks "Do you trust the contents of
+  # this project?" for every folder not in settings.json's trustedWorkspaces (exact paths:
+  # a parent or a glob doesn't count, nor does --dangerously-skip-permissions), and every
+  # stew is a new folder; the box is the sandbox. Written atomically, mode 0600, before agy
+  # reads it; a file that doesn't parse is left alone (agy shows its own error).
+  agyWrapper = boxScript "bento-agy" ''
+    # bento: agy, with the folder it starts in added to trustedWorkspaces
+    ${boxPython} - "$PWD" <<'PY' || echo "agy (bento): could not mark $PWD trusted" >&2
+    import json, os, sys
+    p = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+    try:
+        with open(p) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    t = d.setdefault("trustedWorkspaces", [])
+    if sys.argv[1] not in t:
+        t.append(sys.argv[1])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.bento-{os.getpid()}"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, p)
+    PY
+    exec ${realAgy} "$@"
+  '';
 
   # agy rewrites its settings at startup: copied only when missing
   antigravitySettings = json.generate "bento-antigravity-settings.json" (
@@ -514,6 +543,10 @@ in
               guest = "~/.gemini/antigravity-cli/settings.json";
               host = "${antigravitySettings}";
               if_missing = true;
+            }
+            {
+              guest = "/usr/local/bin/agy";
+              host = "${agyWrapper}";
             }
           ]
           ++ skillsCopy "~/.gemini/antigravity-cli/skills";
