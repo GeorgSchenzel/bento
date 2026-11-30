@@ -25,8 +25,7 @@ let
   opencode = cfg.agents.opencode;
   antigravity = cfg.agents.antigravity;
 
-  # antigravity-cli needs >= 1.5.13 (modelProvider on a first run; 1.5.15
-  # keeps every conversation): bento's own nixpkgs when it has that (e.g.
+  # antigravity-cli needs >= 1.5.13 (1.5.15 keeps every conversation): bento's own nixpkgs when it has that (e.g.
   # `inputs.bento.inputs.nixpkgs.follows`), else this pinned nixpkgs-unstable
   # (1.5.13 on 2026-11-30)
   antigravityRev = "d9479961b0aad699cf4ab2f6b5b4d8751dabeaea";
@@ -172,7 +171,6 @@ let
   # agy rewrites its settings at startup: copied only when missing
   antigravitySettings = json.generate "bento-antigravity-settings.json" (
     {
-      modelProvider = "gemini";
       toolPermission = "always-proceed";
       agentMode = "accept-edits";
       artifactReviewPolicy = "always-proceed";
@@ -281,6 +279,12 @@ let
   );
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "antigravity" "apiKeyFile" ] ''
+      A Gemini API key doesn't cover a Google subscription: sign in with `agy` inside the box.
+    '')
+  ];
+
   options.programs.bento = {
     enable = lib.mkEnableOption "bento";
 
@@ -422,15 +426,6 @@ in
           NIXPKGS_ALLOW_UNFREE=1). It needs >= 1.5.13.
         '';
       };
-      apiKeyFile = lib.mkOption {
-        type = lib.types.str;
-        example = lib.literalExpression "config.sops.secrets.gemini-api-key.path";
-        description = ''
-          A file holding a Gemini API key (Google AI Studio), read on the host
-          at each exec into GEMINI_API_KEY; with `modelProvider = "gemini"`
-          in the box's settings, agy skips its sign-in.
-        '';
-      };
       model = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -551,7 +546,6 @@ in
           ]
           ++ skillsCopy "~/.gemini/antigravity-cli/skills";
           env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-          env_files.GEMINI_API_KEY = antigravity.apiKeyFile;
         };
       })
     ]

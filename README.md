@@ -223,8 +223,7 @@ programs.bento = {
     settings.model = "zai-coding-plan/glm-5.3";
   };
   agents.antigravity = {
-    enable = true;                # agy, generated settings.json, the key from a file
-    apiKeyFile = "~/.config/sops-nix/secrets/gemini-api-key";
+    enable = true;                # agy, generated settings.json; sign in inside the box
     # model = "gemini-4-neon-high";
   };
   # each enabled agent's skills dir in the box is a copy of this host dir
@@ -238,10 +237,9 @@ when `modelAccounts.<m>` names one; `CLAUDE_ACCOUNT=<name>` in the env (set it
 per launch or per cell, `bento cell create -e CLAUDE_ACCOUNT=work`; an unknown
 name fails); else the default. `claude-<name>` always runs on that account.
 
-**antigravity** (`agy`, Antigravity's CLI): the key is a Gemini API key from
-Google AI Studio (https://aistudio.google.com/app/api-keys), read into
-`GEMINI_API_KEY` at each exec; the box's
-`~/.gemini/antigravity-cli/settings.json` (`modelProvider: gemini`, no
+**antigravity** (`agy`, Antigravity's CLI): no credentials from the host; sign
+in with your Google account in agy inside the box (a Gemini API key doesn't
+cover a subscription). The box's `~/.gemini/antigravity-cli/settings.json` (no
 permission prompts, no alt screen) is copied only when missing, since agy
 rewrites it (what you choose in agy, e.g. its color scheme, stays). The box's `agy`
 is a wrapper (`/usr/local/bin/agy`) that adds the folder it starts in to
@@ -268,7 +266,7 @@ ref.
 Nothing of the host's own agent config is mounted or copied: boxes are made from
 this config alone. Every exec gets each claude account's token as
 `CLAUDE_ACCOUNT_<NAME>_TOKEN` (the default one as `CLAUDE_CODE_OAUTH_TOKEN`), each
-opencode key as `OPENCODE_KEY_<ID>` and the Gemini key as `GEMINI_API_KEY`, read
+opencode key as `OPENCODE_KEY_<ID>`, read
 from their files on the host at that exec. On PATH, `/usr/local/bin` comes before
 the config's tools, so a wrapper there shadows a tool's binary.
 
