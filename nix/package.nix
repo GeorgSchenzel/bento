@@ -1,4 +1,4 @@
-# The bento CLI, on Linux (macOS is for later).
+# The bento CLI, on Linux and Apple Silicon macOS.
 {
   lib,
   stdenv,
@@ -22,18 +22,32 @@ let
 
   targets = {
     aarch64-linux = {
+      os = "linux";
       arch = "aarch64";
       bundleHash = "sha256-YzGynmE7OBthjXlp4kvT/MPRN+uvL5WwKdOLl+8wJ7k=";
     };
     x86_64-linux = {
+      os = "linux";
       arch = "x86_64";
       bundleHash = "sha256-quK+xkiJDuiieP4GCYHCstrTEzAlKYYLDZJOxIet0S0=";
     };
+    # Apple Silicon: msb is signed (ad hoc) with the hypervisor entitlement
+    # and links system frameworks only, so it is installed untouched
+    aarch64-darwin = {
+      os = "darwin";
+      arch = "aarch64";
+      bundleHash = "sha256-ed/vedmTPwKYlruWGi6o9Yf1MV49QNx0NDXYUHoE2TA=";
+    };
   };
   target = targets.${stdenv.hostPlatform.system};
+  libkrunfwFile =
+    if stdenv.hostPlatform.isDarwin then
+      "libkrunfw.${lib.versions.major libkrunfwVersion}.dylib"
+    else
+      "libkrunfw.so.${libkrunfwVersion}";
 
   runtimeBundle = fetchurl {
-    url = "${release}/microsandbox-linux-${target.arch}.tar.gz";
+    url = "${release}/microsandbox-${target.os}-${target.arch}.tar.gz";
     hash = target.bundleHash;
   };
 
@@ -42,9 +56,11 @@ let
     version = msbVersion;
     src = runtimeBundle;
     sourceRoot = ".";
-    nativeBuildInputs = [ autoPatchelfHook ];
-    buildInputs = [ stdenv.cc.cc.lib ];
+    nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [ autoPatchelfHook ];
+    buildInputs = lib.optionals stdenv.hostPlatform.isLinux [ stdenv.cc.cc.lib ];
     dontStrip = true; # libkrunfw carries the guest kernel
+    # on darwin any rewrite of msb would void its signature and entitlements
+    dontFixup = stdenv.hostPlatform.isDarwin;
     installPhase = ''
       mkdir -p $out/bin $out/lib
       cp msb $out/bin/
@@ -94,7 +110,7 @@ craneLib.buildPackage (
       wrapProgram $out/bin/bento \
         --prefix PATH : ${lib.makeBinPath [ git ]} \
         --set-default MSB_PATH ${runtime}/bin/msb \
-        --set-default MSB_LIBKRUNFW_PATH ${runtime}/lib/libkrunfw.so.${libkrunfwVersion}
+        --set-default MSB_LIBKRUNFW_PATH ${runtime}/lib/${libkrunfwFile}
     '';
 
     passthru = { inherit runtime; };

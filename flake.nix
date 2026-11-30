@@ -15,10 +15,10 @@
     }:
     let
       package = pkgs: pkgs.callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; };
-      # Linux for now; macOS (Apple Silicon) is for later
       packageSystems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs packageSystems;
     in
