@@ -94,6 +94,12 @@ bx() { "$B" exec "$@" </dev/null; } # exec without stdin
 out_of() { "$B" exec "$@" </dev/null 2>/dev/null; }
 cx() { "$B" exec "$1" --cell "$2" "${@:3}" </dev/null; } # exec in a cell, without stdin
 cell_out() { cx "$@" 2>/dev/null; }
+# in_pty <command line>: run it under a pseudo-terminal, stdin passed through
+# (util-linux script on Linux; macOS has BSD script, whose syntax differs)
+in_pty() {
+  if [ "$(uname)" = Darwin ]; then script -q /dev/null sh -c "$1"; else script -qec "$1" /dev/null; fi
+}
+export -f in_pty # the checks run it under bash -c
 state_is() { "$B" ls --json | grep -q "\"name\":\"p0-a\",\"state\":\"$1\""; }
 # whether a dockerd runs for a cell (its waiter, which has dockerd's arguments, is none)
 has_dockerd() { "$B" exec p0-a -- sh -c "pgrep -x dockerd -a | grep -q -- '--data-root /bento/data/cells/$1/'" </dev/null >/dev/null 2>&1; }
@@ -344,7 +350,7 @@ h"
 
 s_enter() {
   bento stop p0-a >/dev/null 2>&1
-  check "enter starts a stopped box" sh -c "printf 'echo entered-\$((40+2))\nexit\n' | script -qec '$B enter p0-a' /dev/null | grep -q entered-42"
+  check "enter starts a stopped box" bash -c "printf 'echo entered-\$((40+2))\nexit\n' | in_pty '$B enter p0-a' | grep -q entered-42"
   "$B" exec p0-a -- sleep 1000 </dev/null >/dev/null 2>&1 &
   EXEC_PID=$!
   sleep 2
@@ -407,7 +413,7 @@ s_cells() {
   check "exec --cell: env of the box, the cell, then -e" test "$(cell_out p0-a one -e E2E_ENV=x -- sh -c 'echo $E2E_ENV $CELLVAR $BENTO_CELL $DOCKER_HOST')" = "x c1 one unix:///var/run/cells/one/docker.sock"
   check "exec --cell: the cell's own network namespace" sh -c "test \"\$('$B' exec p0-a --cell one -- readlink /proc/self/ns/net </dev/null)\" != \"\$('$B' exec p0-a -- readlink /proc/self/ns/net </dev/null)\""
   check "exec --cell: the cell's own cgroup" test "$(cell_out p0-a one -- cat /proc/self/cgroup)" = 0::/cell-one/user
-  check "enter --cell: bash in the cell's dir" sh -c "printf 'echo in-\$BENTO_CELL-\$PWD\nexit\n' | script -qec '$B enter p0-a --cell two' /dev/null | grep -q in-two-/workspace/two"
+  check "enter --cell: bash in the cell's dir" bash -c "printf 'echo in-\$BENTO_CELL-\$PWD\nexit\n' | in_pty '$B enter p0-a --cell two' | grep -q in-two-/workspace/two"
   expect_code "exec without --cell: the box's own namespace, as before" 0 bx p0-a -- sh -c 'test -z "$BENTO_CELL" && test "$(pwd)" = /workspace'
   for c in one two; do
     check "$c: HTTPS out" sh -c "'$B' exec p0-a --cell $c -- curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info </dev/null 2>/dev/null | grep -qx 200"
@@ -448,7 +454,7 @@ s_cells() {
   check "... two's stay" sh -c "'$B' exec p0-a -- pgrep -f '[s]leep 1001' </dev/null >/dev/null && test \"\$('$B' exec p0-a --cell two -- curl -sS http://127.0.0.1:8080/ </dev/null)\" = served-by-two"
   check "... one works again at once (its docker too)" test "$(cell_out p0-a one -- sh -c 'docker image ls -q nginx:alpine | wc -l')" = 1
   cx p0-a one -- docker start web >/dev/null 2>&1
-  check "... only its container runs in it" sh -c "test \"\$('$B' exec p0-a --cell one -- docker ps -q </dev/null | wc -l)\" = 1"
+  check "... only its container runs in it" sh -c "test \"\$('$B' exec p0-a --cell one -- docker ps -q </dev/null | wc -l | tr -d ' ')\" = 1"
   expect_code "cell rm without --force refuses while containers run" 125 bento cell rm p0-a one
   check "... naming them" grep -q "containers run in cell 'one'" "$H/last.err"
   expect_code "cell stop of a missing cell is 121" 121 bento cell stop p0-a nope
