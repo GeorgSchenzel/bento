@@ -173,8 +173,7 @@ Not needed: `~/.config/bento/config.yaml` (home-manager writes it).
 browser on the host, pin the box's address and drop the port from the URLs
 (`programs.bento.settings`: `boxes.stews.ip = "127.77.0.10"; url_port =
 80;`, Config), then on NixOS send `*.stew` to that address and its port 80
-to the proxy's 7080 (macOS: not done yet; it would take `/etc/resolver/stew`, a
-dnsmasq and a `pf` rdr; the `:7080` URLs work without). `/etc/hosts` has no wildcards, so a local dnsmasq
+to the proxy's 7080 (nix-darwin: below). `/etc/hosts` has no wildcards, so a local dnsmasq
 answers `.stew` and forwards the rest. Not tested on a live system:
 
 ```nix
@@ -216,6 +215,29 @@ A browser with its own DNS over HTTPS skips all of it. Cell names carry no
 box: `*.stew` is one box's, so another box's cells need entries of their own
 (`address = [ "/stew/<ip>" "/<cell>.stew/<other ip>" ]`, the longer name
 wins), and a rule for its address.
+
+On macOS (nix-darwin) the same with dnsmasq and `pf`: nix-darwin's dnsmasq writes
+`/etc/resolver/stew`, so only `.stew` names go to it, and a user may not bind port 80 on
+the box's address, so a `pf` rdr in an anchor of Apple's `/etc/pf.conf` (which has
+`rdr-anchor "com.apple/*"` and stays as it is) sends it to 7080:
+
+```nix
+services.dnsmasq = {
+  enable = true;
+  addresses.stew = "127.77.0.10";        # *.stew → the box
+};
+launchd.daemons.bento-port80 = {
+  script = ''
+    if ! /sbin/pfctl -s nat 2>/dev/null | /usr/bin/grep -q 'rdr-anchor "com.apple/\*"'; then
+      /sbin/pfctl -f /etc/pf.conf
+    fi
+    echo 'rdr pass on lo0 inet proto tcp from any to 127.77.0.10 port 80 -> 127.77.0.10 port 7080' \
+      | /sbin/pfctl -a com.apple/bento -f -
+    /sbin/pfctl -E
+  '';
+  serviceConfig = { RunAtLoad = true; KeepAlive = false; };
+};
+```
 
 ## Config
 
