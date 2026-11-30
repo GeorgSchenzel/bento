@@ -23,6 +23,35 @@ let
 
   claude = cfg.agents.claude;
   opencode = cfg.agents.opencode;
+  antigravity = cfg.agents.antigravity;
+
+  # antigravity-cli needs >= 1.5.13 (modelProvider on a first run; 1.5.15
+  # keeps every conversation): bento's own nixpkgs when it has that (e.g.
+  # `inputs.bento.inputs.nixpkgs.follows`), else this pinned nixpkgs-unstable
+  # (1.5.13 on 2026-11-30)
+  antigravityRev = "d9479961b0aad699cf4ab2f6b5b4d8751dabeaea";
+  antigravityOwn =
+    lib.versionAtLeast (self.inputs.nixpkgs.legacyPackages.${system}.antigravity-cli.version or "0")
+      "1.5.13";
+  antigravityRef =
+    if antigravityOwn then
+      "${nixpkgsRef}#antigravity-cli"
+    else
+      "github:NixOS/nixpkgs/${antigravityRev}#antigravity-cli";
+
+  # paths in the box (bento's guest.rs: TOOLS, EXTRA)
+  boxBash = "/nix/var/nix/gcroots/bento/tools/bin/bash";
+  realClaude = "/nix/var/nix/gcroots/bento/extra/claude/bin/claude";
+
+  # a script for the box: its interpreter is the box's bash (a host store
+  # path, as writeShellScript's, isn't there)
+  boxScript =
+    name: text:
+    pkgs.writeTextFile {
+      inherit name;
+      executable = true;
+      text = "#!${boxBash}\n" + text;
+    };
 
   # claude reads managed settings with the highest precedence, so the box's
   # permission mode never depends on the host's settings.json
@@ -38,6 +67,178 @@ let
   envName = n: lib.toUpper (lib.replaceStrings [ "-" "." ] [ "_" "_" ] n);
   claudeTokenVar = n: "CLAUDE_ACCOUNT_${envName n}_TOKEN";
   opencodeKeyVar = n: "OPENCODE_KEY_${envName n}";
+
+  # `claude-<name>`: claude on that account, whatever the env says
+  claudeAccountWrapper =
+    n:
+    boxScript "bento-claude-${n}" ''
+      # bento: claude on account ${n}
+      if [ -z "''${${claudeTokenVar n}:-}" ]; then
+        echo "claude-${n}: ${claudeTokenVar n} is not set (its token file unreadable on the host?)" >&2
+        exit 2
+      fi
+      export CLAUDE_CODE_OAUTH_TOKEN="''$${claudeTokenVar n}"
+      exec ${realClaude} "$@"
+    '';
+
+  # `claude`: the account of `--model`'s entry in modelAccounts, else the
+  # one CLAUDE_ACCOUNT names, else the default (CLAUDE_CODE_OAUTH_TOKEN as
+  # bento sets it)
+  claudeWrapper = boxScript "bento-claude" ''
+    # bento: claude, its account picked by --model (modelAccounts), then
+    # CLAUDE_ACCOUNT, then the default
+    account=
+    model=
+    prev=
+    for a in "$@"; do
+      [ "$a" = -- ] && break
+      if [ "$prev" = --model ]; then model=$a; fi
+      case $a in --model=*) model=''${a#--model=} ;; esac
+      prev=$a
+    done
+    case $model in
+    ${
+      lib.concatStrings (
+        lib.mapAttrsToList (
+          m: a: "  ${lib.escapeShellArg m}) account=${lib.escapeShellArg a} ;;\n"
+        ) claude.modelAccounts
+      )
+    }esac
+    if [ -z "$account" ] && [ -n "''${CLAUDE_ACCOUNT:-}" ]; then
+      account=$CLAUDE_ACCOUNT
+    fi
+    if [ -n "$account" ]; then
+      case $account in
+    ${
+      lib.concatStrings (
+        lib.mapAttrsToList (
+          n: _: "    ${lib.escapeShellArg n}) token=\${${claudeTokenVar n}:-} ;;\n"
+        ) claude.accounts
+      )
+    }    *)
+        echo "claude: no account '$account' (accounts: ${lib.concatStringsSep ", " (lib.attrNames claude.accounts)})" >&2
+        exit 2
+        ;;
+      esac
+      if [ -z "$token" ]; then
+        echo "claude: account '$account' has no token (its file unreadable on the host?)" >&2
+        exit 2
+      fi
+      export CLAUDE_CODE_OAUTH_TOKEN=$token
+    fi
+    exec ${realClaude} "$@"
+  '';
+
+  claudeWrappers = [
+    {
+      guest = "/usr/local/bin/claude";
+      host = "${claudeWrapper}";
+    }
+  ]
+  ++ lib.mapAttrsToList (n: _: {
+    guest = "/usr/local/bin/claude-${n}";
+    host = "${claudeAccountWrapper n}";
+  }) claude.accounts;
+
+  # agy rewrites its settings at startup: copied only when missing
+  antigravitySettings = json.generate "bento-antigravity-settings.json" (
+    {
+      modelProvider = "gemini";
+      toolPermission = "always-proceed";
+      agentMode = "accept-edits";
+      artifactReviewPolicy = "always-proceed";
+      allowNonWorkspaceAccess = true;
+      altScreenMode = "never";
+      showTips = false;
+      showFeedbackSurvey = false;
+    }
+    // lib.optionalAttrs (antigravity.model != null) { inherit (antigravity) model; }
+  );
+
+  # skillsFrom's path under the host's HOME, for home.file (null: elsewhere)
+  home = config.home.homeDirectory;
+  skillsRel =
+    if cfg.skillsFrom == null then
+      null
+    else if lib.hasPrefix "~/" cfg.skillsFrom then
+      lib.removePrefix "~/" cfg.skillsFrom
+    else if lib.hasPrefix "${home}/" cfg.skillsFrom then
+      lib.removePrefix "${home}/" cfg.skillsFrom
+    else
+      null;
+
+  # each enabled agent's skills dir in the box, a copy of skillsFrom
+  skillsCopy =
+    guest:
+    lib.optional (cfg.skillsFrom != null) {
+      inherit guest;
+      host = cfg.skillsFrom;
+    };
+
+  # what an agent in a box should know about the box's other agents
+  boxAgentsSkill = pkgs.writeText "bento-box-agents-SKILL.md" (
+    ''
+      ---
+      name: box-agents
+      description: The coding agents installed in this box (bento) and how to start one as a
+        sub-agent or worker - which command, which account, which model. Use before
+        delegating work to another agent with hc or stew.
+      ---
+      This box has these agent CLIs on PATH (generated by bento from the host's config):
+
+    ''
+    + lib.optionalString claude.enable (
+      ''
+        **claude** (Claude Code)
+        - `claude` uses the default account `${claude.defaultAccount}`${
+          lib.optionalString (
+            claude.model != null
+          ) ", model `${claude.model}` unless `--model` says otherwise"
+        }.
+        - Accounts: ${lib.concatMapStringsSep ", " (n: "`${n}`") (lib.attrNames claude.accounts)}.
+          `claude-<account>` (e.g. ${
+            lib.concatMapStringsSep ", " (n: "`claude-${n}`") (lib.attrNames claude.accounts)
+          })
+          always uses that account.
+        - `CLAUDE_ACCOUNT=<account> claude …` picks an account for one launch; it is inherited,
+          so a stew or terminal started with it keeps it.
+      ''
+      + lib.optionalString (claude.modelAccounts != { }) ''
+        - Some models are routed to an account automatically: `claude --model <m>` with
+        ${
+          lib.concatStrings (lib.mapAttrsToList (m: a: "  - `${m}` → account `${a}`
+") claude.modelAccounts)
+        }  (this wins over CLAUDE_ACCOUNT).
+      ''
+      + "
+"
+    )
+    + lib.optionalString opencode.enable ''
+      **opencode**
+      - `opencode` (TUI) or `opencode run "<task>"`; providers: ${
+        lib.concatMapStringsSep ", " (n: "`${n}`") (lib.attrNames opencode.apiKeyFiles)
+      }${lib.optionalString (opencode.settings ? model) "; default model `${opencode.settings.model}`"}.
+
+    ''
+    + lib.optionalString antigravity.enable ''
+      **antigravity** (`agy`, Gemini models)
+      - `agy -i "<task>"` (interactive, starts on the task), `agy -p "<task>"` (headless, runs
+        once and exits); `--model <slug>` (`agy models` lists them)${
+          lib.optionalString (antigravity.model != null) "; default `${antigravity.model}`"
+        }.
+
+    ''
+    + ''
+      Starting one:
+      - In this stew, as a sub-agent or background worker: with hc, e.g.
+        `hc run -- claude-<account> --model <m> "<task>"` or `hc run -- agy -i "<task>"`
+        (then `hc wait`, `hc read`, `hc send`; see `hc --skill`).
+      - In another stew, or a new one: `stew agent <id> [--agent claude|opencode|antigravity]
+        [--model <m>] [--account <account>] "<task>"`, or
+        `stew new … [--account <account>] --start`.
+      Pick the account the person asked for; otherwise leave the default.
+    ''
+  );
 
   # the person's settings, then the box's: keys from the env, no permission prompts
   opencodeBox = json.generate "bento-opencode.json" (
@@ -105,9 +306,10 @@ in
           path goes into the config; an unreadable one is a warning, and its
           variable stays unset). Every exec gets each as
           CLAUDE_ACCOUNT_<NAME>_TOKEN, and the default one as
-          CLAUDE_CODE_OAUTH_TOKEN: a launcher picks another by setting
-          CLAUDE_CODE_OAUTH_TOKEN from its variable (a `claude` wrapper in
-          this preset is planned for that).
+          CLAUDE_CODE_OAUTH_TOKEN. The box's `claude` is a wrapper
+          (/usr/local/bin/claude) that picks the account by `--model`
+          (modelAccounts), then CLAUDE_ACCOUNT=<name>, then the default;
+          `claude-<name>` always uses that account.
         '';
       };
       defaultAccount = lib.mkOption {
@@ -115,6 +317,17 @@ in
         default = if claude.accounts == { } then "" else lib.head (lib.attrNames claude.accounts);
         defaultText = "the first account by name";
         description = "The account claude uses unless a launcher picks another.";
+      };
+      modelAccounts = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = lib.literalExpression ''{ fable = "work"; }'';
+        description = ''
+          Models by the account they run on: `claude --model <m>` (the
+          wrapper this preset puts at /usr/local/bin/claude) uses `<m>`'s
+          account here, over CLAUDE_ACCOUNT and the default. Exact match on
+          the `--model` value.
+        '';
       };
       model = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -165,6 +378,51 @@ in
         '';
       };
     };
+
+    agents.antigravity = {
+      enable = lib.mkEnableOption "antigravity's CLI (agy) in every box (a preset)";
+      tool = lib.mkOption {
+        type = lib.types.str;
+        default = antigravityRef;
+        defaultText = lib.literalMD ''
+          antigravity-cli of bento's own nixpkgs when it has >= 1.5.13, else
+          of a pinned newer nixpkgs-unstable
+        '';
+        description = ''
+          Flake ref of antigravity-cli (unfree; bento builds tools with
+          NIXPKGS_ALLOW_UNFREE=1). It needs >= 1.5.13.
+        '';
+      };
+      apiKeyFile = lib.mkOption {
+        type = lib.types.str;
+        example = lib.literalExpression "config.sops.secrets.gemini-api-key.path";
+        description = ''
+          A file holding a Gemini API key (Google AI Studio), read on the host
+          at each exec into GEMINI_API_KEY; with `modelProvider = "gemini"`
+          in the box's settings, agy skips its sign-in.
+        '';
+      };
+      model = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "gemini-4-neon-high";
+        description = "agy's default model in boxes, by its slug (`agy models`).";
+      };
+    };
+
+    skillsFrom = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "~/.agents/skills";
+      description = ''
+        A host dir of skills (each a dir with a SKILL.md), copied at each
+        boot into each enabled agent's skills dir in the box
+        (~/.claude/skills, ~/.config/opencode/skills,
+        ~/.gemini/antigravity-cli/skills). When it is under the host's HOME,
+        bento also writes its generated `box-agents` skill there (which
+        agents, accounts and models the box has, and how to start one).
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -179,10 +437,29 @@ in
             assertion = !claude.enable || claude.accounts ? ${claude.defaultAccount};
             message = "programs.bento.agents.claude: defaultAccount must name one of accounts (set at least one).";
           }
+          {
+            assertion =
+              !claude.enable || lib.all (a: claude.accounts ? ${a}) (lib.attrValues claude.modelAccounts);
+            message = "programs.bento.agents.claude: every modelAccounts value must name one of accounts.";
+          }
+          {
+            assertion =
+              !claude.enable
+              || lib.all (n: builtins.match "[A-Za-z0-9][A-Za-z0-9_.-]*" n != null) (
+                lib.attrNames claude.accounts
+              );
+            message = "programs.bento.agents.claude: account names are letters, digits, '.', '_' and '-' (they name claude-<name>).";
+          }
         ];
+        warnings = lib.optional (
+          cfg.skillsFrom != null && skillsRel == null
+        ) "programs.bento.skillsFrom is not under HOME: the box-agents skill isn't written there.";
         home.packages = lib.mkIf supported [ cfg.package ];
         xdg.configFile."bento/config.yaml".source = yaml.generate "bento-config.yaml" cfg.settings;
       }
+      (lib.mkIf (skillsRel != null) {
+        home.file."${skillsRel}/box-agents/SKILL.md".source = boxAgentsSkill;
+      })
       (lib.mkIf claude.enable {
         programs.bento.settings = {
           tools.claude = claude.tool;
@@ -197,7 +474,9 @@ in
               host = "${claudeState}";
               if_missing = true;
             }
-          ];
+          ]
+          ++ claudeWrappers
+          ++ skillsCopy "~/.claude/skills";
           env = {
             CLAUDE_CONFIG_DIR = "${config.home.homeDirectory}/.claude";
             # the "trust this folder" prompt, which the permission mode doesn't cover
@@ -221,9 +500,25 @@ in
               guest = "/etc/opencode-bento/opencode.json";
               host = "${opencodeBox}";
             }
-          ];
+          ]
+          ++ skillsCopy "~/.config/opencode/skills";
           env.OPENCODE_CONFIG = "/etc/opencode-bento/opencode.json";
           env_files = lib.mapAttrs' (n: f: lib.nameValuePair (opencodeKeyVar n) f) opencode.apiKeyFiles;
+        };
+      })
+      (lib.mkIf antigravity.enable {
+        programs.bento.settings = {
+          tools.antigravity = antigravity.tool;
+          copy = [
+            {
+              guest = "~/.gemini/antigravity-cli/settings.json";
+              host = "${antigravitySettings}";
+              if_missing = true;
+            }
+          ]
+          ++ skillsCopy "~/.gemini/antigravity-cli/skills";
+          env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+          env_files.GEMINI_API_KEY = antigravity.apiKeyFile;
         };
       })
     ]

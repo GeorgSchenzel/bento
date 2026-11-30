@@ -50,15 +50,20 @@ pub fn cell_dir(cell: &str) -> String {
 /// bento's own env, set in every process it starts (the names are
 /// names::RESERVED_ENV).
 pub fn own_env(config: &Config, home: &Path) -> Vec<(String, String)> {
-    let mut path = vec![format!("{TOOLS}/bin")];
+    // /usr/local/bin before the config's tools: a wrapper there (an agent
+    // preset's `claude`) shadows the tool's own binary, and execs it by its
+    // full path under EXTRA
+    let mut path = vec![
+        format!("{TOOLS}/bin"),
+        "/usr/local/sbin".into(),
+        "/usr/local/bin".into(),
+    ];
     for (tool, _) in &config.tools {
         path.push(format!("{EXTRA}/{tool}/bin"));
     }
     path.extend(
         [
             "/nix/var/nix/profiles/default/bin",
-            "/usr/local/sbin",
-            "/usr/local/bin",
             "/usr/sbin",
             "/usr/bin",
             "/sbin",
@@ -197,10 +202,13 @@ git: {github.com: /t1, gitlab.com: /t2}
     }
 
     #[test]
-    fn path_has_bentos_tools_then_the_configs() {
+    fn path_has_bentos_tools_then_usr_local_then_the_configs() {
         let env = own_env(&cfg(), Path::new("/home/u"));
         let path = &env.iter().find(|(k, _)| k == "PATH").unwrap().1;
-        assert!(path.starts_with(&format!("{TOOLS}/bin:{EXTRA}/claude/bin:{EXTRA}/hc/bin:")));
+        assert!(path.starts_with(&format!(
+            "{TOOLS}/bin:/usr/local/sbin:/usr/local/bin:{EXTRA}/claude/bin:{EXTRA}/hc/bin:"
+        )));
+        assert_eq!(path.matches("/usr/local/bin").count(), 1);
         for (k, _) in &env {
             assert!(crate::names::is_reserved_env(k), "{k} must be reserved");
         }

@@ -212,6 +212,9 @@ programs.bento = {
   agents.claude = {
     enable = true;                # tool, managed settings, a token per account
     accounts.main = "~/.config/sops-nix/secrets/bento/claude-token";
+    accounts.work = "~/.config/sops-nix/secrets/bento/claude-token-work";
+    defaultAccount = "main";
+    modelAccounts.fable = "work"; # `claude --model fable` runs on work
     model = "opus";               # a token alone doesn't tell claude the plan
   };
   agents.opencode = {
@@ -219,8 +222,38 @@ programs.bento = {
     apiKeyFiles.zai-coding-plan = "~/.config/sops-nix/secrets/zai-api-key";
     settings.model = "zai-coding-plan/glm-5.3";
   };
+  agents.antigravity = {
+    enable = true;                # agy, generated settings.json, the key from a file
+    apiKeyFile = "~/.config/sops-nix/secrets/gemini-api-key";
+    # model = "gemini-4-neon-high";
+  };
+  # each enabled agent's skills dir in the box is a copy of this host dir
+  skillsFrom = "~/.agents/skills";
 };
 ```
+
+**claude's accounts**: the box's `claude` is a wrapper (`/usr/local/bin/claude`,
+ahead of the tools on PATH) that picks the account by, in order: `--model <m>`
+when `modelAccounts.<m>` names one; `CLAUDE_ACCOUNT=<name>` in the env (set it
+per launch or per cell, `bento cell create -e CLAUDE_ACCOUNT=work`; an unknown
+name fails); else the default. `claude-<name>` always runs on that account.
+
+**antigravity** (`agy`, Antigravity's CLI): the key is a Gemini API key from
+Google AI Studio (https://aistudio.google.com/app/api-keys), read into
+`GEMINI_API_KEY` at each exec; the box's
+`~/.gemini/antigravity-cli/settings.json` (`modelProvider: gemini`, no
+permission prompts, no alt screen) is copied only when missing, since agy
+rewrites it. It needs antigravity-cli >= 1.5.13: the default `tool` is the one
+of bento's own nixpkgs when it has that, else of a pinned newer
+nixpkgs-unstable. It is unfree; boxes build tools with
+`NIXPKGS_ALLOW_UNFREE=1`.
+
+**Skills**: with `skillsFrom`, each enabled agent preset copies that host dir
+at each boot into its skills dir in the box (`~/.claude/skills`,
+`~/.config/opencode/skills`, `~/.gemini/antigravity-cli/skills`). When it is
+under HOME, the module also writes a generated `box-agents/SKILL.md` there:
+the box's agents, claude's accounts and `modelAccounts`, and how to start one
+with `hc` or `stew`.
 
 The agents' versions are the packages of the nixpkgs revision bento's own
 flake.lock pins (`agents.<agent>.tool`). To choose them from your own config:
@@ -230,9 +263,10 @@ ref.
 
 Nothing of the host's own agent config is mounted or copied: boxes are made from
 this config alone. Every exec gets each claude account's token as
-`CLAUDE_ACCOUNT_<NAME>_TOKEN` (the default one as `CLAUDE_CODE_OAUTH_TOKEN`) and each
-opencode key as `OPENCODE_KEY_<ID>`, read from their files on the host at that
-exec.
+`CLAUDE_ACCOUNT_<NAME>_TOKEN` (the default one as `CLAUDE_CODE_OAUTH_TOKEN`), each
+opencode key as `OPENCODE_KEY_<ID>` and the Gemini key as `GEMINI_API_KEY`, read
+from their files on the host at that exec. On PATH, `/usr/local/bin` comes before
+the config's tools, so a wrapper there shadows a tool's binary.
 
 `copy` entries (`{guest, host, if_missing}`) put a copy of a host file or
 dir in the box at each boot (with `if_missing: true` only when the guest path
