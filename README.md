@@ -9,7 +9,8 @@ read-write: files go in and out with `bento exec` (`-i -- tar -x …` in,
 `-- tar -c …` out). bento knows nothing of repos or agents; agents are tools and config files (see the
 home-manager presets).
 
-Linux (x86_64, aarch64) with KVM. macOS is for later.
+Linux (x86_64, aarch64) with KVM, or macOS on Apple Silicon (aarch64-darwin, Hypervisor.framework;
+the box addresses need `lo0` aliases, Install). A box runs Linux on the host's CPU.
 
 ## Commands
 
@@ -123,7 +124,8 @@ code through (126/127 not executable/found, 128+n killed by signal n).
 
 ## Install
 
-With home-manager, on a Linux host with KVM (`/dev/kvm` usable by the user):
+With home-manager, on a Linux host with KVM (`/dev/kvm` usable by the user) or a Mac with
+Apple Silicon:
 
 ```nix
 # flake.nix
@@ -135,6 +137,26 @@ programs.bento.enable = true;   # the rest: Config, below
 
 The module installs the package (its msb runtime with it) and writes the config.
 Nothing runs until a box is created.
+
+**macOS**: Linux answers on all of 127/8, macOS only on the loopback addresses configured
+on `lo0`, so each box address (`instance.loopback`, default `127.77.0.0/24`) needs an alias,
+else `create` fails with `failed to publish TCP port 127.77.0.1:7080: Can't assign requested
+address`. Aliases need root and are gone after a reboot; with nix-darwin a daemon sets the
+whole range at boot:
+
+```nix
+launchd.daemons.bento-loopback = {
+  script = ''
+    for i in $(seq 1 254); do
+      /sbin/ifconfig lo0 alias 127.77.0.$i up
+    done
+  '';
+  serviceConfig = { RunAtLoad = true; KeepAlive = false; };
+};
+```
+
+(by hand: `sudo ifconfig lo0 alias 127.77.0.1 up`, one per address). msb's darwin runtime is
+signed (the hypervisor entitlement), so the package installs it untouched.
 
 What must outlive a reboot (with impermanence: persist it):
 
@@ -151,7 +173,8 @@ Not needed: `~/.config/bento/config.yaml` (home-manager writes it).
 browser on the host, pin the box's address and drop the port from the URLs
 (`programs.bento.settings`: `boxes.stews.ip = "127.77.0.10"; url_port =
 80;`, Config), then on NixOS send `*.stew` to that address and its port 80
-to the proxy's 7080. `/etc/hosts` has no wildcards, so a local dnsmasq
+to the proxy's 7080 (macOS: not done yet; it would take `/etc/resolver/stew`, a
+dnsmasq and a `pf` rdr; the `:7080` URLs work without). `/etc/hosts` has no wildcards, so a local dnsmasq
 answers `.stew` and forwards the rest. Not tested on a live system:
 
 ```nix
