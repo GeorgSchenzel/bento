@@ -26,11 +26,15 @@
 #
 # Optional:
 #   E2E_GITHUB_TOKEN, E2E_GITLAB_TOKEN  token file paths for github.com and
-#     gitlab.com (default ~/.config/bento/secrets/{github,gitlab}); when the
+#     E2E_GITLAB_HOST (default gitlab.com; default ~/.config/bento/secrets/{github,gitlab}); when the
 #     file is there the box's credential helper is checked against it (by
 #     hash; no token is printed)
 #   E2E_GITHUB_REPO=https://github.com/<you>/<repo>  clone + push a branch (and
 #   E2E_GITLAB_REPO=https://gitlab.com/<you>/<repo>  delete it), with those tokens
+#   E2E_FORGES=1   also build gh and glab as tools and call each one's API
+#     (`gh api user`, `glab api --hostname <gitlab host> $E2E_GITLAB_API`,
+#     default `user`; a token without read_user needs e.g. projects/<id>)
+#     with the tokens above: the configs bento makes from `git`
 #   E2E_AGENTS=1   also build claude and opencode as tools, set them up as the
 #     home-manager presets do and have each run a shell command unprompted:
 #     E2E_CLAUDE_TOKEN (default ~/.config/bento/secrets/claude), a token file,
@@ -154,13 +158,20 @@ ln -s "$H/linked/d" "$H/copydir/d"
 printf 'secret-1\n' >"$H/secret"
 GH_TOKEN_FILE=${E2E_GITHUB_TOKEN:-$HOME/.config/bento/secrets/github}
 GL_TOKEN_FILE=${E2E_GITLAB_TOKEN:-$HOME/.config/bento/secrets/gitlab}
+GL_HOST=${E2E_GITLAB_HOST:-gitlab.com}
 # a fake host with a fake token (always), one whose token file is missing (a
 # warning, not a failed boot), and the real ones when their files are there
 printf 'fake-token-1\n' >"$H/fake-token"
 GIT="  git.e2e.invalid: $H/fake-token"$'\n'"  missing.e2e.invalid: $H/no-such-token"$'\n'
 [ -f "$GH_TOKEN_FILE" ] && GIT+="  github.com: $GH_TOKEN_FILE"$'\n'
-[ -f "$GL_TOKEN_FILE" ] && GIT+="  gitlab.com: $GL_TOKEN_FILE"$'\n'
+[ -f "$GL_TOKEN_FILE" ] && GIT+="  $GL_HOST: $GL_TOKEN_FILE"$'\n'
+# a host of each other form: GitHub by its kind, a forge with no CLI
+GIT+="  ghe.e2e.invalid: {token: $H/fake-token, kind: github}"$'\n'
+GIT+="  gitea.e2e.invalid: {token: $H/fake-token, kind: other}"$'\n'
 TOOLS="  hello: github:NixOS/nixpkgs/$REV#hello"$'\n'
+if [ "${E2E_FORGES:-}" = 1 ]; then
+  TOOLS+="  gh: github:NixOS/nixpkgs/$REV#gh"$'\n'"  glab: github:NixOS/nixpkgs/$REV#glab"$'\n'
+fi
 # what the home-manager presets add for the agents (nix/home-manager.nix)
 A_COPY="" A_ENV="" A_ENVF=""
 if [ "${E2E_AGENTS:-}" = 1 ]; then
@@ -585,7 +596,7 @@ password=fake-token-1"
     sh -c "! printf 'protocol=https\nhost=missing.e2e.invalid\n\n' | '$B' exec p0-a -i -e GIT_TERMINAL_PROMPT=0 -- git credential fill >/dev/null 2>&1"
   # a real token: compared by hash, never printed
   pw_hash() { sed -n 's/^password=//p' | tr -d '\n' | sha256sum; }
-  for hf in "github.com $GH_TOKEN_FILE" "gitlab.com $GL_TOKEN_FILE"; do
+  for hf in "github.com $GH_TOKEN_FILE" "$GL_HOST $GL_TOKEN_FILE"; do
     set -- $hf
     if [ -f "$2" ]; then
       check "git: $1's helper gives the token in its file" \
@@ -594,6 +605,27 @@ password=fake-token-1"
       skip "git: $1's helper ($2 missing)"
     fi
   done
+  # gh's and glab's configs, from the tokens by each host's kind
+  check "git: glab's config has the gitlab hosts, mode 0600" \
+    bx p0-a -- sh -c 'c=$GLAB_CONFIG_DIR/config.yml; [ "$(stat -c %a "$c")" = 600 ] && grep -q "^  git.e2e.invalid:" "$c" && grep -q "api_host: git.e2e.invalid" "$c" && ! grep -q "ghe\.e2e\|gitea\|missing\.e2e" "$c"'
+  check "git: gh's hosts.yml has the github hosts, mode 0600" \
+    bx p0-a -- sh -c 'c=$GH_CONFIG_DIR/hosts.yml; [ "$(stat -c %a "$c")" = 600 ] && grep -q "^ghe.e2e.invalid:" "$c" && grep -q "oauth_token: fake-token-1$" "$c" && ! grep -q "gitea" "$c" && grep -qx "version: \"1\"" "$GH_CONFIG_DIR/config.yml"'
+  check "git: a github-kind host's username is x-access-token" \
+    sh -c "cred() { printf 'protocol=https\nhost=%s\n\n' \"\$1\" | '$B' exec p0-a -i -- git credential fill 2>/dev/null; }; cred ghe.e2e.invalid | grep -qx username=x-access-token"
+  if [ "${E2E_FORGES:-}" = 1 ]; then
+    if [ -f "$GH_TOKEN_FILE" ]; then
+      expect_code "gh: api user, with the token from git" 0 bx p0-a -- gh api user
+    else
+      skip "gh api user ($GH_TOKEN_FILE missing)"
+    fi
+    if [ -f "$GL_TOKEN_FILE" ]; then
+      expect_code "glab: api ${E2E_GITLAB_API:-user} on $GL_HOST, with the token from git" 0 bx p0-a -- glab api --hostname "$GL_HOST" "${E2E_GITLAB_API:-user}"
+    else
+      skip "glab api user ($GL_TOKEN_FILE missing)"
+    fi
+  else
+    skip "gh and glab API calls (E2E_FORGES=1)"
+  fi
   gitpush() { # <repo url> <what>
     bx p0-a -- sh -c 'cd /workspace && rm -rf gp && git clone -q "$1" gp && cd gp && git checkout -q -b "$2" && git -c user.name=bento-e2e -c user.email=e2e@bento commit -q --allow-empty -m "bento e2e" && git push -q origin "$2" && git push -q origin --delete "$2"' sh "$1" "bento-e2e-$$"
   }

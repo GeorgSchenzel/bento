@@ -543,27 +543,22 @@ async fn git_tokens(config: &Config, sb: &Sandbox) -> Result<()> {
     fn pairs<'a>(v: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
         v.iter().map(|(h, t)| (*h, t.as_str())).collect()
     }
-    let files = [
-        (
-            guest::GH_CONFIG,
-            "hosts.yml",
-            guest::gh_hosts_yaml(&pairs(&gh)),
-        ),
-        (
-            guest::GLAB_CONFIG,
-            "config.yml",
-            guest::glab_config_yaml(&pairs(&glab)),
-        ),
-    ];
-    for (dir, name, yaml) in files {
-        let Some(yaml) = yaml else { continue };
-        let path = format!("{dir}/{name}");
+    let mut files = vec![];
+    if let Some(hosts) = guest::gh_hosts_yaml(&pairs(&gh)) {
+        files.push((format!("{}/hosts.yml", guest::GH_CONFIG), hosts));
+        let config = guest::GH_CONFIG_YML.to_string();
+        files.push((format!("{}/config.yml", guest::GH_CONFIG), config));
+    }
+    if let Some(config) = guest::glab_config_yaml(&pairs(&glab)) {
+        files.push((format!("{}/config.yml", guest::GLAB_CONFIG), config));
+    }
+    let chmod = format!("{}/bin/chmod", guest::TOOLS);
+    for (path, content) in files {
         sb.fs()
-            .write(&path, yaml)
+            .write(&path, content)
             .await
             .with_context(|| format!("writing {path}"))?;
         // glab refuses a config others can read
-        let chmod = format!("{}/bin/chmod", guest::TOOLS);
         exec::tool(sb, &[&chmod, "600", &path], &[], None, false)
             .await?
             .check(&format!("writing {path}"))?;

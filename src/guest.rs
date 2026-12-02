@@ -151,6 +151,11 @@ pub fn gh_hosts_yaml(hosts: &[(&str, &str)]) -> Option<String> {
     (!map.is_empty()).then(|| serde_yaml::to_string(&map).expect("hosts.yml"))
 }
 
+/// gh's config.yml beside its hosts.yml: says the hosts are in gh's current
+/// format. Without it gh migrates hosts.yml to multiple accounts first, asking
+/// every host's API for its user, and one it can't reach fails every command.
+pub const GH_CONFIG_YML: &str = "version: \"1\"\n";
+
 /// glab's config.yml for the hosts of kind gitlab (`(host, token)`), None
 /// when there are none.
 pub fn glab_config_yaml(hosts: &[(&str, &str)]) -> Option<String> {
