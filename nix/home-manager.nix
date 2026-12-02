@@ -70,6 +70,9 @@ let
   claudeManaged = json.generate "bento-claude-managed-settings.json" {
     permissions.defaultMode = "bypassPermissions";
     skipDangerousModePermissionPrompt = true;
+    # no memories of its own in a box: what a box should know is in its
+    # instructions and skills, and the box's ~/.claude is thrown away with it
+    autoMemoryEnabled = false;
   };
   # claude's first-run onboarding, skipped (auth comes from the token); the
   # file is claude's own state after that, so it is copied only when missing
@@ -213,13 +216,23 @@ let
       host = cfg.skillsFrom;
     };
 
-  # instructionsFrom, copied to an enabled agent's global instructions file in the box
+  # `instructions`, composed, copied to an enabled agent's global instructions
+  # file in the box (nothing when empty)
+  instructionsFile = pkgs.writeText "bento-instructions.md" cfg.instructions;
   instructionsCopy =
     guest:
-    lib.optional (cfg.instructionsFrom != null) {
+    lib.optional (cfg.instructions != "") {
       inherit guest;
-      host = cfg.instructionsFrom;
+      host = "${instructionsFile}";
     };
+
+  # bento's own part of `instructions`
+  bentoInstructions =
+    "# Bento\n\nYou are in a bento box: a sandbox VM, made from the host's bento config alone.\n"
+    + lib.optionalString (skillsRel != null) (
+      "The `box-agents` skill says which coding agents and accounts this box has and how to\n"
+      + "start one: load it before starting another agent.\n"
+    );
 
   # what an agent in a box should know about the box's other agents
   boxAgentsSkill = pkgs.writeText "bento-box-agents-SKILL.md" (
@@ -301,6 +314,10 @@ in
   imports = [
     (lib.mkRemovedOptionModule [ "programs" "bento" "agents" "antigravity" "apiKeyFile" ] ''
       A Gemini API key doesn't cover a Google subscription: sign in with `agy` inside the box.
+    '')
+    (lib.mkRemovedOptionModule [ "programs" "bento" "instructionsFrom" ] ''
+      Use programs.bento.instructions (lines, merged from every module; see its description
+      for the order) instead of a host file.
     '')
   ];
 
@@ -472,15 +489,19 @@ in
       '';
     };
 
-    instructionsFrom = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      example = "~/.agents/AGENTS.md";
+    instructions = lib.mkOption {
+      type = lib.types.lines;
+      default = "";
+      example = lib.literalExpression ''lib.mkAfter "Answer in German."'';
       description = ''
-        A host file of global instructions, copied at each boot into each enabled agent's
-        global instructions file in the box (~/.claude/CLAUDE.md,
-        ~/.config/opencode/AGENTS.md, ~/.gemini/AGENTS.md): what every agent there reads
-        without loading a skill.
+        Global instructions for the agents in a box, merged from every module that sets them
+        and copied at each boot into each enabled agent's global instructions file there
+        (~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md, ~/.gemini/AGENTS.md); nothing is
+        copied when empty. bento adds its own part (what a box is, the box-agents skill).
+
+        Order (mkOrder priorities, lower first): stew's part at the default (1000); bento's
+        at 1200; other tools' parts at 1300 (`lib.mkOrder 1300`); your own text last with
+        `lib.mkAfter` (1500).
       '';
     };
   };
@@ -515,6 +536,7 @@ in
           cfg.skillsFrom != null && skillsRel == null
         ) "programs.bento.skillsFrom is not under HOME: the box-agents skill isn't written there.";
         home.packages = lib.mkIf supported [ cfg.package ];
+        programs.bento.instructions = lib.mkOrder 1200 bentoInstructions;
         xdg.configFile."bento/config.yaml".source = yaml.generate "bento-config.yaml" settingsOut;
       }
       # the CLIs bento writes configs for (guest.rs: gh_hosts_yaml,

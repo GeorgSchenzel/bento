@@ -332,9 +332,26 @@ at each boot into its skills dir in the box (`~/.claude/skills`,
 `~/.config/opencode/skills`, `~/.gemini/antigravity-cli/skills`). When it is
 under HOME, the module also writes a generated `box-agents/SKILL.md` there:
 the box's agents, claude's accounts and `modelAccounts`, and how to start one
-with `hc` or `stew`. With `instructionsFrom` (a host file), each enabled agent
-gets it at each boot as its global instructions (`~/.claude/CLAUDE.md`,
-`~/.config/opencode/AGENTS.md`, `~/.gemini/AGENTS.md`).
+with `hc` or `stew`.
+
+**Instructions**: `instructions` (lines, merged from every module that sets it)
+is copied at each boot into each enabled agent's global instructions file in the
+box (`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`,
+`~/.gemini/AGENTS.md`); nothing when empty. bento adds its own short part (you
+are in a bento box; the `box-agents` skill says which agents and accounts there
+are). Parts are ordered by priority, lower first: stew's at the default (1000),
+bento's at 1200, other tools' at `lib.mkOrder 1300`, your own last with
+`lib.mkAfter`:
+
+```nix
+programs.bento.instructions = lib.mkAfter ''
+  Answer in German.
+'';
+```
+
+claude's managed settings in the box (`/etc/claude-code/managed-settings.json`)
+turn off its auto memory (`autoMemoryEnabled: false`) beside the permission
+prompts: what a box should know comes from its instructions and skills.
 
 The agents' versions are the packages of the nixpkgs revision bento's own
 flake.lock pins (`agents.<agent>.tool`). To choose them from your own config:
