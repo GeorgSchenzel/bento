@@ -332,7 +332,9 @@ at each boot into its skills dir in the box (`~/.claude/skills`,
 `~/.config/opencode/skills`, `~/.gemini/antigravity-cli/skills`). When it is
 under HOME, the module also writes a generated `box-agents/SKILL.md` there:
 the box's agents, claude's accounts and `modelAccounts`, and how to start one
-with `hc` or `stew`.
+with `hc` or `stew`. With `instructionsFrom` (a host file), each enabled agent
+gets it at each boot as its global instructions (`~/.claude/CLAUDE.md`,
+`~/.config/opencode/AGENTS.md`, `~/.gemini/AGENTS.md`).
 
 The agents' versions are the packages of the nixpkgs revision bento's own
 flake.lock pins (`agents.<agent>.tool`). To choose them from your own config:

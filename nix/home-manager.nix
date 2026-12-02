@@ -213,6 +213,14 @@ let
       host = cfg.skillsFrom;
     };
 
+  # instructionsFrom, copied to an enabled agent's global instructions file in the box
+  instructionsCopy =
+    guest:
+    lib.optional (cfg.instructionsFrom != null) {
+      inherit guest;
+      host = cfg.instructionsFrom;
+    };
+
   # what an agent in a box should know about the box's other agents
   boxAgentsSkill = pkgs.writeText "bento-box-agents-SKILL.md" (
     ''
@@ -463,6 +471,18 @@ in
         agents, accounts and models the box has, and how to start one).
       '';
     };
+
+    instructionsFrom = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "~/.agents/AGENTS.md";
+      description = ''
+        A host file of global instructions, copied at each boot into each enabled agent's
+        global instructions file in the box (~/.claude/CLAUDE.md,
+        ~/.config/opencode/AGENTS.md, ~/.gemini/AGENTS.md): what every agent there reads
+        without loading a skill.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -527,7 +547,8 @@ in
             }
           ]
           ++ claudeWrappers
-          ++ skillsCopy "~/.claude/skills";
+          ++ skillsCopy "~/.claude/skills"
+          ++ instructionsCopy "~/.claude/CLAUDE.md";
           env = {
             CLAUDE_CONFIG_DIR = "${config.home.homeDirectory}/.claude";
             # the "trust this folder" prompt, which the permission mode doesn't cover
@@ -552,7 +573,8 @@ in
               host = "${opencodeBox}";
             }
           ]
-          ++ skillsCopy "~/.config/opencode/skills";
+          ++ skillsCopy "~/.config/opencode/skills"
+          ++ instructionsCopy "~/.config/opencode/AGENTS.md";
           env.OPENCODE_CONFIG = "/etc/opencode-bento/opencode.json";
           env_files = lib.mapAttrs' (n: f: lib.nameValuePair (opencodeKeyVar n) f) opencode.apiKeyFiles;
         };
@@ -571,7 +593,8 @@ in
               host = "${agyWrapper}";
             }
           ]
-          ++ skillsCopy "~/.gemini/antigravity-cli/skills";
+          ++ skillsCopy "~/.gemini/antigravity-cli/skills"
+          ++ instructionsCopy "~/.gemini/AGENTS.md";
           env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
         };
       })
