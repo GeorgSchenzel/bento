@@ -251,6 +251,8 @@ programs.bento = {
     channels.wok.socket = "~/.local/share/wok/wok.sock";
     # token files by path only (e.g. sops-nix's); a missing one is a warning
     git."github.com" = "~/.config/sops-nix/secrets/git/github-com";
+    git."gitlab.example.com" = "~/.config/sops-nix/secrets/git/gitlab";
+    git."gitea.example.com" = { token = "/run/secrets/gitea"; kind = "other"; };
     # whatever else a box should have on PATH, each a flake ref
     tools.just = "github:NixOS/nixpkgs/<rev>#just";
   };
@@ -274,6 +276,36 @@ programs.bento = {
   # each enabled agent's skills dir in the box is a copy of this host dir
   skillsFrom = "~/.agents/skills";
 };
+```
+
+**Git hosts** (`git`): a token file per host (as in `https://<host>/…`), the
+plain path or `{token: <path>, kind: github|gitlab|other}`. At each boot bento
+reads each token and puts it, on the box's `/var/run` tmpfs only, where git's
+credential helper finds it (clones and pushes over https; a box has no SSH
+key), and by the host's kind in a config for its forge's CLI:
+
+- `github` (github.com's default; GitHub Enterprise needs `kind: github`): gh's
+  `hosts.yml` in `GH_CONFIG_DIR=/var/run/bento-gh`;
+- `gitlab` (any other host's default): glab's `config.yml` (mode 0600, the
+  host as `api_host`) in `GLAB_CONFIG_DIR=/var/run/bento-glab`;
+- `other` (Gitea, Forgejo, Bitbucket, ...): git's credential helper only.
+
+So `gh api user` and `glab api --hostname <host> …` work in a box. bento sets
+`GH_CONFIG_DIR` and `GLAB_CONFIG_DIR` in every exec (`env` can't set them), and
+both configs are made again at each boot (a `gh auth login` inside the box
+doesn't outlive a restart). The home-manager module puts `gh` and `glab` in
+`tools` (nixpkgs' at bento's pinned revision, as `lib.mkDefault`) when a host of
+that kind is configured; set `tools.gh`/`tools.glab` to choose your own. Without
+the module, add them to `tools` yourself.
+
+```yaml
+git:
+  github.com: ~/.config/bento/secrets/github
+  gitlab.example.com: ~/.config/bento/secrets/gitlab
+  gitea.example.com: {token: /run/secrets/gitea, kind: other}
+tools:
+  gh: github:NixOS/nixpkgs/<rev>#gh
+  glab: github:NixOS/nixpkgs/<rev>#glab
 ```
 
 **claude's accounts**: the box's `claude` is a wrapper (`/usr/local/bin/claude`,

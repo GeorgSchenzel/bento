@@ -39,13 +39,14 @@ done
 # /run and /var/run are plain rootfs dirs (msb mounts no tmpfs; /run holds
 # msb's own files), so pidfiles and sockets there would outlive a stop: on the
 # next boot a stale pid belongs to another process. A tmpfs on /var/run (the
-# cells' namespaces, docker sockets and pids, the git tokens, bento's mark
+# cells' namespaces, docker sockets and pids, the git tokens and gh's and
+# glab's configs made from them, bento's mark
 # that the box has booted) starts it empty at every boot. The image has no
 # /var/run. The cells come up after msb wrote /etc/resolv.conf (bento-cell
 # points it at the in-box resolver).
 mkdir -p /var/run
 ismnt /var/run || mount -t tmpfs -o mode=755 tmpfs /var/run
-mkdir -m 700 -p /var/run/bento-git
+mkdir -m 700 -p /var/run/bento-git /var/run/bento-gh /var/run/bento-glab
 bento-cell boot >"$S/cells.log" 2>&1 || fail "the cells didn't come up" "$S/cells.log"
 for ((i = 0; i < ${#channels[@]}; i += 2)); do
   name=${channels[i]}

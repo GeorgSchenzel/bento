@@ -72,6 +72,8 @@ pub const RESERVED_ENV: &[&str] = &[
     "SSL_CERT_FILE",
     "GIT_SSL_CAINFO",
     "GIT_CONFIG_SYSTEM",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
     "IS_SANDBOX",
     "TERMINFO_DIRS",
 ];

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::config::Config;
+use crate::config::{Config, GitKind};
 
 /// The embedded tools' GC root (built in the box, see tools/bootstrap.sh).
 pub const TOOLS: &str = "/nix/var/nix/gcroots/bento/tools";
@@ -29,6 +29,12 @@ pub const DATA: &str = "/bento/data";
 /// The git tokens, one file per host, named after it: put there at each boot
 /// (on the /var/run tmpfs: never on a disk), read by GIT_HELPER.
 pub const GIT: &str = "/var/run/bento-git";
+/// gh's config dir (GH_CONFIG_DIR): its hosts.yml, made at each boot from
+/// the `git` hosts of kind github, beside GIT on the tmpfs.
+pub const GH_CONFIG: &str = "/var/run/bento-gh";
+/// glab's config dir (GLAB_CONFIG_DIR): its config.yml, made at each boot
+/// from the `git` hosts of kind gitlab, beside GIT on the tmpfs.
+pub const GLAB_CONFIG: &str = "/var/run/bento-glab";
 /// git's credential helper in a box (tools/git-credential.sh).
 pub const GIT_HELPER: &str = "/nix/var/nix/gcroots/bento/tools/bin/bento-git-credential";
 /// The box's own nix-daemon (bootstrap.sh starts it).
@@ -84,6 +90,8 @@ pub fn own_env(config: &Config, home: &Path) -> Vec<(String, String)> {
         ("SSL_CERT_FILE".into(), certs.clone()),
         ("GIT_SSL_CAINFO".into(), certs),
         ("GIT_CONFIG_SYSTEM".into(), GITCONFIG.into()),
+        ("GH_CONFIG_DIR".into(), GH_CONFIG.into()),
+        ("GLAB_CONFIG_DIR".into(), GLAB_CONFIG.into()),
         // claude allows skipping permissions as root only in a sandbox
         ("IS_SANDBOX".into(), "1".into()),
         ("TERMINFO_DIRS".into(), format!("{TOOLS}/share/terminfo")),
@@ -105,13 +113,71 @@ pub fn merge_env(layers: &[&[(String, String)]]) -> Vec<(String, String)> {
     out
 }
 
-/// The username a git host expects with a token.
-pub fn git_user(host: &str) -> &'static str {
-    if host == "github.com" {
-        "x-access-token"
-    } else {
-        "oauth2"
+/// The username a forge expects with a token.
+pub fn git_user(kind: GitKind) -> &'static str {
+    match kind {
+        GitKind::Github => "x-access-token",
+        GitKind::Gitlab | GitKind::Other => "oauth2",
     }
+}
+
+/// A token as read from its file: without the trailing newline.
+pub fn token_text(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// gh's hosts.yml for the hosts of kind github (`(host, token)`), None when
+/// there are none. Serialized, so no token can break the YAML.
+pub fn gh_hosts_yaml(hosts: &[(&str, &str)]) -> Option<String> {
+    #[derive(serde::Serialize)]
+    struct Host<'a> {
+        oauth_token: &'a str,
+        git_protocol: &'a str,
+    }
+    let map: std::collections::BTreeMap<&str, Host> = hosts
+        .iter()
+        .map(|(h, t)| {
+            (
+                *h,
+                Host {
+                    oauth_token: t,
+                    git_protocol: "https",
+                },
+            )
+        })
+        .collect();
+    (!map.is_empty()).then(|| serde_yaml::to_string(&map).expect("hosts.yml"))
+}
+
+/// glab's config.yml for the hosts of kind gitlab (`(host, token)`), None
+/// when there are none.
+pub fn glab_config_yaml(hosts: &[(&str, &str)]) -> Option<String> {
+    #[derive(serde::Serialize)]
+    struct Host<'a> {
+        token: &'a str,
+        api_host: &'a str,
+        api_protocol: &'a str,
+        git_protocol: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct File<'a> {
+        hosts: std::collections::BTreeMap<&'a str, Host<'a>>,
+    }
+    let hosts: std::collections::BTreeMap<&str, Host> = hosts
+        .iter()
+        .map(|(h, t)| {
+            let host = Host {
+                token: t,
+                api_host: h,
+                api_protocol: "https",
+                git_protocol: "https",
+            };
+            (*h, host)
+        })
+        .collect();
+    (!hosts.is_empty()).then(|| serde_yaml::to_string(&File { hosts }).expect("config.yml"))
 }
 
 /// A value in a git config file: quoted, with `\` and `"` escaped and
@@ -132,10 +198,11 @@ pub fn gitconfig(config: &Config, identity: Option<(&str, &str)>) -> String {
             git_value(GIT_HELPER)
         ));
     }
-    for (host, _) in &config.git {
+    for g in &config.git {
         out.push_str(&format!(
-            "[credential \"https://{host}\"]\n\tusername = {}\n",
-            git_user(host)
+            "[credential \"https://{}\"]\n\tusername = {}\n",
+            g.host,
+            git_user(g.kind)
         ));
     }
     if let Some((name, email)) = identity {
@@ -193,7 +260,7 @@ mod tests {
                 r#"
 channels: {wok: {socket: /w.sock}, stew: {socket: /s.sock}}
 tools: {claude: github:a/b/c#claude, hc: github:a/hc/d#hc}
-git: {github.com: /t1, gitlab.com: /t2}
+git: {github.com: /t1, gitlab.com: /t2, ghe.example.com: {token: /t3, kind: github}}
 "#,
             ),
             &inst,
@@ -237,11 +304,39 @@ git: {github.com: /t1, gitlab.com: /t2}
         )));
         assert!(g.contains("[credential \"https://github.com\"]\n\tusername = x-access-token\n"));
         assert!(g.contains("[credential \"https://gitlab.com\"]\n\tusername = oauth2\n"));
+        assert!(
+            g.contains("[credential \"https://ghe.example.com\"]\n\tusername = x-access-token\n")
+        );
         assert!(g.contains("name = \"A \\\"b\\\" \\\\c[core]\""));
         assert_eq!(g.matches("[core]").count(), 1); // inside a quoted value only
         assert!(!g.contains("\n[core]"));
         // no git hosts: no helper
         assert_eq!(gitconfig(&Config::default(), None), "");
+    }
+
+    #[test]
+    fn gh_and_glab_configs() {
+        assert_eq!(gh_hosts_yaml(&[]), None);
+        assert_eq!(glab_config_yaml(&[]), None);
+        assert_eq!(
+            gh_hosts_yaml(&[("github.com", "ghp_1")]).unwrap(),
+            "github.com:\n  oauth_token: ghp_1\n  git_protocol: https\n"
+        );
+        assert_eq!(
+            glab_config_yaml(&[("gitlab.tuwien.ac.at", "glpat-1")]).unwrap(),
+            "hosts:\n  gitlab.tuwien.ac.at:\n    token: glpat-1\n    api_host: gitlab.tuwien.ac.at\n    api_protocol: https\n    git_protocol: https\n"
+        );
+        // a token YAML would read as something else stays a string
+        let nasty = "a: b\n- #'\"x";
+        let y = glab_config_yaml(&[("h.example:8443", nasty)]).unwrap();
+        let v: serde_yaml::Value = serde_yaml::from_str(&y).unwrap();
+        assert_eq!(v["hosts"]["h.example:8443"]["token"].as_str(), Some(nasty));
+        assert_eq!(
+            v["hosts"]["h.example:8443"]["api_host"].as_str(),
+            Some("h.example:8443")
+        );
+        assert_eq!(token_text(b"tok\r\n\n"), "tok");
+        assert_eq!(token_text(b"tok"), "tok");
     }
 
     #[test]

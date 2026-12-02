@@ -11,7 +11,7 @@ use microsandbox::{MicrosandboxError, NetworkPolicy, NetworkProfile};
 use microsandbox_image::ext4::{format_ext4, Ext4FormatOptions};
 use serde::Serialize;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, GitKind};
 use crate::exec;
 use crate::fail::{self, fail};
 use crate::guest;
@@ -504,28 +504,69 @@ async fn init(instance: &Instance, config: &Config, st: &mut BoxState, sb: &Sand
 }
 
 /// Each git host's token, read from its file now and put in the box under
-/// the host's name (guest::GIT, where the box's credential helper looks). A
-/// missing token file leaves that host without credentials, it doesn't fail
-/// the boot (only `copy` and tools do).
+/// the host's name (guest::GIT, where the box's credential helper looks), and
+/// by its kind into gh's hosts.yml (guest::GH_CONFIG) or glab's config.yml
+/// (guest::GLAB_CONFIG), mode 0600. A missing token file leaves that host
+/// without credentials, it doesn't fail the boot (only `copy` and tools do).
 async fn git_tokens(config: &Config, sb: &Sandbox) -> Result<()> {
-    for (host, path) in &config.git {
-        match std::fs::read(path) {
-            Ok(token) => sb
-                .fs()
-                .write(&format!("{}/{host}", guest::GIT), token)
-                .await
-                .with_context(|| format!("git.{host}: its token"))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => eprintln!(
-                "bento: warning: git.{host}: {}: no such file; {host} gets no credentials",
-                path.display()
-            ),
+    let mut gh = vec![];
+    let mut glab = vec![];
+    for g in &config.git {
+        let host = &g.host;
+        let token = match std::fs::read(&g.token) {
+            Ok(token) => token,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "bento: warning: git.{host}: {}: no such file; {host} gets no credentials",
+                    g.token.display()
+                );
+                continue;
+            }
             Err(err) => {
                 return Err(fail(
                     fail::OTHER,
-                    format!("git.{host}: {}: {err}", path.display()),
+                    format!("git.{host}: {}: {err}", g.token.display()),
                 ))
             }
+        };
+        let text = guest::token_text(&token);
+        sb.fs()
+            .write(&format!("{}/{host}", guest::GIT), token)
+            .await
+            .with_context(|| format!("git.{host}: its token"))?;
+        match g.kind {
+            GitKind::Github => gh.push((host.as_str(), text)),
+            GitKind::Gitlab => glab.push((host.as_str(), text)),
+            GitKind::Other => {}
         }
+    }
+    fn pairs<'a>(v: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
+        v.iter().map(|(h, t)| (*h, t.as_str())).collect()
+    }
+    let files = [
+        (
+            guest::GH_CONFIG,
+            "hosts.yml",
+            guest::gh_hosts_yaml(&pairs(&gh)),
+        ),
+        (
+            guest::GLAB_CONFIG,
+            "config.yml",
+            guest::glab_config_yaml(&pairs(&glab)),
+        ),
+    ];
+    for (dir, name, yaml) in files {
+        let Some(yaml) = yaml else { continue };
+        let path = format!("{dir}/{name}");
+        sb.fs()
+            .write(&path, yaml)
+            .await
+            .with_context(|| format!("writing {path}"))?;
+        // glab refuses a config others can read
+        let chmod = format!("{}/bin/chmod", guest::TOOLS);
+        exec::tool(sb, &[&chmod, "600", &path], &[], None, false)
+            .await?
+            .check(&format!("writing {path}"))?;
     }
     Ok(())
 }
@@ -544,7 +585,16 @@ async fn copy_in(sb: &Sandbox, e: &config::Entry, env: &[(String, String)]) -> R
     if e.if_missing {
         args.push("if-missing");
     }
-    script(sb, guest::BASH, "copy-in.sh", &args, env, Some(archive), false).await
+    script(
+        sb,
+        guest::BASH,
+        "copy-in.sh",
+        &args,
+        env,
+        Some(archive),
+        false,
+    )
+    .await
 }
 
 fn warn_dns(st: &BoxState) {
@@ -603,7 +653,11 @@ pub async fn rm(instance: &Instance, name: &str, force: bool) -> Result<()> {
     names::check_box(name)?;
     let _lock = Lock::box_lock(instance, name)?;
     let Some(st) = state::load(instance, name)? else {
-        return if force { Ok(()) } else { Err(fail::no_box(name)) };
+        return if force {
+            Ok(())
+        } else {
+            Err(fail::no_box(name))
+        };
     };
     remove_sandbox(&st).await?;
     state::remove_file(&st.disk(instance))?;
@@ -632,7 +686,10 @@ async fn remove_sandbox(st: &BoxState) -> Result<()> {
 pub async fn gc(instance: &Instance, name: &str) -> Result<()> {
     let (sb, ..) = ensure_booted(instance, name).await?;
     let gc = format!("{}/nix-collect-garbage", guest::IMAGE_BIN);
-    let env = [("NIX_REMOTE".to_string(), format!("unix://{}", guest::NIX_SOCK))];
+    let env = [(
+        "NIX_REMOTE".to_string(),
+        format!("unix://{}", guest::NIX_SOCK),
+    )];
     exec::tool(&sb, &[&gc], &env, None, true)
         .await
         .and_then(|out| out.check("collecting the store's garbage"))
@@ -719,7 +776,10 @@ mod tests {
             d.display()
         );
         let with = config::parse(Some(&text), &inst).unwrap();
-        assert_eq!(spec_of(&mounts(&with, Path::new("/d.img")).unwrap()), spec_of(&m));
+        assert_eq!(
+            spec_of(&mounts(&with, Path::new("/d.img")).unwrap()),
+            spec_of(&m)
+        );
         // a missing host path fails the boot
         let bad = config::parse(
             Some("copy: [{guest: /etc/x, host: /nonexistent/bento}]"),

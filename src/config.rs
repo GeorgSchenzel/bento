@@ -29,14 +29,49 @@ pub struct Config {
     pub copy: Vec<Entry>,
     pub env: Vec<(String, String)>,
     pub env_files: Vec<(String, PathBuf)>,
-    /// Git host (as in `https://<host>/…`) → token file.
-    pub git: Vec<(String, PathBuf)>,
+    /// Git hosts (as in `https://<host>/…`), each with its token file and
+    /// forge, in config order.
+    pub git: Vec<GitHost>,
     /// The port in the URLs `cell ports` prints on the host (80: none). The
     /// proxy listens on guest::PROXY_PORT whatever it is: a host that sends
     /// another port there does that itself.
     pub url_port: u16,
     /// `boxes.<name>`, by name: what the config says of a box of that name.
     pub boxes: Vec<(String, BoxConfig)>,
+}
+
+/// A `git` entry: a host's token, for git's credential helper and, by its
+/// kind, gh's or glab's config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitHost {
+    pub host: String,
+    pub token: PathBuf,
+    pub kind: GitKind,
+}
+
+/// The forge a git host runs: which CLI gets its token, and the username git
+/// sends with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitKind {
+    /// gh's hosts.yml.
+    Github,
+    /// glab's config.yml.
+    Gitlab,
+    /// git's credential helper only (Gitea, Forgejo, Bitbucket, ...).
+    Other,
+}
+
+impl GitKind {
+    /// The kind of a host whose entry names none: github.com is GitHub, any
+    /// other host GitLab.
+    pub fn of(host: &str) -> GitKind {
+        if host == "github.com" {
+            GitKind::Github
+        } else {
+            GitKind::Gitlab
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -166,10 +201,28 @@ struct File {
     #[serde(default)]
     env_files: Pairs<String>,
     #[serde(default)]
-    git: Pairs<String>,
+    git: Pairs<FileGit>,
     url_port: Option<u16>,
     #[serde(default)]
     boxes: Pairs<FileBox>,
+}
+
+/// A `git` value: the token file, or `{token, kind}`.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a token file path, or {token: <path>, kind: github|gitlab|other}"
+)]
+enum FileGit {
+    Path(String),
+    Entry(FileGitEntry),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileGitEntry {
+    token: String,
+    kind: Option<GitKind>,
 }
 
 #[derive(Deserialize)]
@@ -344,12 +397,17 @@ pub fn parse(text: Option<&str>, instance: &Instance) -> Result<Config> {
         let path = expand(&format!("env_files.{name}"), &path, home)?;
         config.env_files.push((name, path));
     }
-    for (host, path) in file.git.0 {
+    for (host, value) in file.git.0 {
         if !is_git_host(&host) {
             bail!("git: '{host}' is not a host name");
         }
-        let path = expand(&format!("git.{host}"), &path, home)?;
-        config.git.push((host, path));
+        let (path, kind) = match value {
+            FileGit::Path(p) => (p, None),
+            FileGit::Entry(e) => (e.token, e.kind),
+        };
+        let token = expand(&format!("git.{host}"), &path, home)?;
+        let kind = kind.unwrap_or_else(|| GitKind::of(&host));
+        config.git.push(GitHost { host, token, kind });
     }
     check_overlaps(&config)?;
     for (name, _) in &config.env_files {
@@ -534,7 +592,7 @@ boxes:
         assert!(c.copy[0].if_missing && !c.copy[1].if_missing);
         assert_eq!(c.copy[1].host, Path::new("/home/u/.config/nvim"));
         assert!(c.env.contains(&("N".into(), "3".into())));
-        assert_eq!(c.git[1].0, "gitlab.example.com:8443");
+        assert_eq!(c.git[1].host, "gitlab.example.com:8443");
         assert_eq!(c.channel_ports()[1].1, CHANNEL_PORT_BASE + 1);
         assert_eq!(c.url_port, 80);
         assert_eq!(Config::default().url_port, 7080);
@@ -587,6 +645,33 @@ boxes:
     }
 
     #[test]
+    fn git_entries_with_and_without_a_kind() {
+        let c = ok(r#"
+git:
+  github.com: ~/gh
+  gitlab.example.com: /gl
+  ghe.example.com: {token: /ghe, kind: github}
+  gitea.example.com: {token: ~/gt, kind: other}
+  gitlab.com: {token: /glc}
+"#);
+        let got: Vec<_> = c
+            .git
+            .iter()
+            .map(|g| (g.host.as_str(), g.token.to_str().unwrap(), g.kind))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("github.com", "/home/u/gh", GitKind::Github),
+                ("gitlab.example.com", "/gl", GitKind::Gitlab),
+                ("ghe.example.com", "/ghe", GitKind::Github),
+                ("gitea.example.com", "/home/u/gt", GitKind::Other),
+                ("gitlab.com", "/glc", GitKind::Gitlab),
+            ]
+        );
+    }
+
+    #[test]
     fn bad_values_fail() {
         for (text, want) in [
             ("instance: {loopback: 10.0.0.0/24}", "127.0.0.0/8"),
@@ -621,6 +706,15 @@ boxes:
             ("env: {A: x}\nenv_files: {A: /x}", "both"),
             ("git: {'a/b': /x}", "not a host"),
             ("git: {'a:0': /x}", "not a host"),
+            (
+                "git: {a.org: {token: /x, kind: gitea}}",
+                "a token file path, or",
+            ),
+            (
+                "git: {a.org: {token: /x, typo: 1}}",
+                "a token file path, or",
+            ),
+            ("git: {a.org: {kind: other}}", "a token file path, or"),
             ("copy: [{guest: ../x, host: /x}]", "absolute"),
             ("copy: [{guest: /a/../b, host: /x}]", ".."),
             ("copy: [{guest: /a}]", "host"),

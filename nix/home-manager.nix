@@ -38,6 +38,17 @@ let
     else
       "github:NixOS/nixpkgs/${antigravityRev}#antigravity-cli";
 
+  # each `git` entry's forge, as bento reads it (config.rs: GitKind::of): the
+  # kind it names, else github for github.com and gitlab for any other host
+  gitKind = host: v: if lib.isAttrs v && v ? kind then v.kind else if host == "github.com" then "github" else "gitlab";
+  gitKinds = lib.mapAttrsToList gitKind (cfg.settings.git or { });
+  # config.yaml: the settings without the tools this module left null
+  settingsOut =
+    let
+      tools = lib.filterAttrs (_: v: v != null) (cfg.settings.tools or { });
+    in
+    removeAttrs cfg.settings [ "tools" ] // lib.optionalAttrs (tools != { }) { inherit tools; };
+
   # paths in the box (bento's guest.rs: TOOLS, EXTRA)
   boxBash = "/nix/var/nix/gcroots/bento/tools/bin/bash";
   realClaude = "/nix/var/nix/gcroots/bento/extra/claude/bin/claude";
@@ -300,13 +311,18 @@ in
       description = ''
         bento's global config (bento's README, Config), written to
         ~/.config/bento/config.yaml. `env` and `env_files` apply at the next
-        exec, the rest at each box's next boot (`bento restart`).
+        exec, the rest at each box's next boot (`bento restart`). When `git`
+        has a host of kind github (github.com by default), `tools.gh` defaults
+        to gh of bento's nixpkgs; of kind gitlab (any other host by default),
+        `tools.glab` to glab: bento writes their configs from the tokens.
       '';
       example = lib.literalExpression ''
         {
           channels.wok.socket = "~/.local/share/wok/wok.sock";
-          # a token file per git host, by path only (e.g. sops-nix's)
+          # a token file per git host, by path only (e.g. sops-nix's); gh
+          # (github.com) and glab (other hosts) get it too, and are installed
           git."github.com" = "~/.config/sops-nix/secrets/git/github-com";
+          git."gitea.example.com" = { token = "/run/secrets/gitea"; kind = "other"; };
           tools.just = "github:NixOS/nixpkgs/<rev>#just";
         }
       '';
@@ -479,7 +495,18 @@ in
           cfg.skillsFrom != null && skillsRel == null
         ) "programs.bento.skillsFrom is not under HOME: the box-agents skill isn't written there.";
         home.packages = lib.mkIf supported [ cfg.package ];
-        xdg.configFile."bento/config.yaml".source = yaml.generate "bento-config.yaml" cfg.settings;
+        xdg.configFile."bento/config.yaml".source = yaml.generate "bento-config.yaml" settingsOut;
+      }
+      # the CLIs bento writes configs for (guest.rs: gh_hosts_yaml,
+      # glab_config_yaml), unless the settings name their own. Always
+      # defined, null when not wanted (dropped from config.yaml): under
+      # `settings`' type a key that exists only if `git` says so would make
+      # reading `settings.git` recurse
+      {
+        programs.bento.settings.tools = {
+          gh = lib.mkDefault (if lib.elem "github" gitKinds then "${nixpkgsRef}#gh" else null);
+          glab = lib.mkDefault (if lib.elem "gitlab" gitKinds then "${nixpkgsRef}#glab" else null);
+        };
       }
       (lib.mkIf (skillsRel != null) {
         home.file."${skillsRel}/box-agents/SKILL.md".source = boxAgentsSkill;
