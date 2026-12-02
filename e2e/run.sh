@@ -138,7 +138,10 @@ case ${E2E_BUILD:-${FULL:+nix}} in
     # (checked above)
     RT=$(nix build "$ROOT#bento.runtime" --no-link --print-out-paths) || { echo "build failed"; exit 1; }
     export MSB_PATH=$RT/bin/msb MSB_LIBKRUNFW_PATH
-    MSB_LIBKRUNFW_PATH=$(echo "$RT"/lib/libkrunfw.so.*.*.*)
+    # libkrunfw.so.<x.y.z> on Linux, libkrunfw.<x>.dylib on macOS
+    for f in "$RT"/lib/libkrunfw.so.*.*.* "$RT"/lib/libkrunfw.*.dylib; do
+      [ -e "$f" ] && MSB_LIBKRUNFW_PATH=$f
+    done
     (cd "$ROOT" && devenv shell -- cargo build) || { echo "build failed"; exit 1; }
     B=$ROOT/target/debug/bento
     ;;
